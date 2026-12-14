@@ -41,6 +41,19 @@ export const DEFAULT_PINNED_TOOLS = [
   "check",
 ] as const
 
+export type ModelRefOption = {
+  providerID: string
+  id: string
+}
+
+export type ModelCandidate = {
+  id: string
+  providerID: string
+  status?: string
+  enabled?: boolean
+  cost?: ReadonlyArray<{ input?: number; output?: number }>
+}
+
 export type Options = {
   /** Basalt session MCP HTTP JSON-RPC URL (falls back to BASALT_MCP_URL env). */
   mcpUrl?: string
@@ -71,8 +84,12 @@ export type Options = {
   autoMemory?: boolean
   /** Use ctx.experimental.generate.text for staleness verdicts and candidate extraction. */
   memoryLlmExtract?: boolean
-  /** Optional model override (`{ providerID, id }`) for off-turn memory calls. */
-  memoryModel?: { providerID: string; id: string }
+  /**
+   * Optional model override (`{ providerID, id }` or `"providerID/modelID"`)
+   * for off-turn memory calls. Defaults to a cheaper/fast model from the same
+   * provider as the active session model (falling back to the session model).
+   */
+  memoryModel?: ModelRefOption | string
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
 }
@@ -90,7 +107,7 @@ export type ResolvedOptions = {
   pinnedTools: string[]
   autoMemory: boolean
   memoryLlmExtract: boolean
-  memoryModel?: { providerID: string; id: string }
+  memoryModel?: ModelRefOption
   debug: boolean
 }
 
@@ -170,10 +187,31 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out
 }
 
+/** Parse `{ providerID, id }` or `"providerID/modelID"` into a `ModelRefOption`. */
+export function parseModelRef(value: unknown): ModelRefOption | undefined {
+  if (typeof value === "string") {
+    const slash = value.indexOf("/")
+    if (slash <= 0 || slash >= value.length - 1) return undefined
+    const providerID = value.slice(0, slash).trim()
+    const id = value.slice(slash + 1).trim()
+    return providerID && id ? { providerID, id } : undefined
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as { providerID?: unknown; id?: unknown }
+    if (typeof obj.providerID === "string" && typeof obj.id === "string") {
+      const providerID = obj.providerID.trim()
+      const id = obj.id.trim()
+      return providerID && id ? { providerID, id } : undefined
+    }
+  }
+  return undefined
+}
+
 /**
  * Resolve plugin options with precedence:
  *   DEFAULTS < sibling config.json < BASALT_PLUGIN_OPTIONS env JSON < ctx.options
  * `mcpUrl` falls back to `BASALT_MCP_URL` env when not set explicitly.
+ * `memoryModel` falls back to `BASALT_MEMORY_MODEL` env when not set explicitly.
  */
 export function loadOptions(
   ctxOptions?: Record<string, unknown>,
@@ -193,11 +231,19 @@ export function loadOptions(
     // Malformed env JSON: ignore and fall back cleanly.
   }
 
-  const merged: ResolvedOptions = {
+  const rawMerged = {
     ...DEFAULTS,
     ...stripUndefined(fileOptions),
     ...stripUndefined(envOptions),
     ...stripUndefined((ctxOptions ?? {}) as Partial<Options>),
+  }
+
+  const memoryModel =
+    parseModelRef(rawMerged.memoryModel) ?? parseModelRef(env.BASALT_MEMORY_MODEL)
+
+  const merged: ResolvedOptions = {
+    ...rawMerged,
+    memoryModel,
   }
 
   if (!merged.mcpUrl && env.BASALT_MCP_URL) {
@@ -399,6 +445,7 @@ export type SessionMemoryActivity = {
   failFixPairs: FailFixPair[]
   passedCommands: Set<string>
   recentAssistantTexts: string[]
+  sessionModel?: ModelRefOption
   agentWroteSummary: boolean
   lastProcessedFingerprint: string
   inFlight: boolean
@@ -624,6 +671,68 @@ type ExtractedCandidate = {
   paths?: string[]
 }
 
+const NON_CHAT_MODEL_RE =
+  /embed|whisper|tts|dall-e|imagen|moderation|rerank|realtime|audio|transcribe|video/i
+const FAST_MODEL_RE = /mini|flash|haiku|nano|lite|fast|small/i
+
+function positiveInputCost(model: ModelCandidate): number | undefined {
+  const value = model.cost?.[0]?.input
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/**
+ * Pick which model performs off-turn memory calls:
+ *   1. Explicit `configured` override (`memoryModel` / `BASALT_MEMORY_MODEL`)
+ *   2. Cheapest or fast active chat model from the same provider as `sessionModel`
+ *      (never more expensive than `sessionModel` when cost metadata exists)
+ *   3. `sessionModel` itself (guaranteed same provider and authenticated)
+ */
+export function resolveMemoryModel(
+  configured: ModelRefOption | undefined,
+  sessionModel: ModelRefOption | undefined,
+  availableModels?: readonly ModelCandidate[],
+): ModelRefOption | undefined {
+  if (configured) return configured
+  if (!sessionModel) return undefined
+
+  const candidates = (availableModels ?? []).filter(
+    (m) =>
+      m.providerID === sessionModel.providerID &&
+      m.enabled !== false &&
+      (m.status === undefined || m.status === "active") &&
+      !NON_CHAT_MODEL_RE.test(m.id),
+  )
+
+  if (candidates.length > 0) {
+    const currentEntry = candidates.find((m) => m.id === sessionModel.id)
+    const sessionCost = currentEntry ? positiveInputCost(currentEntry) : undefined
+
+    const priced = candidates
+      .map((model) => ({ model, cost: positiveInputCost(model) }))
+      .filter((entry): entry is { model: ModelCandidate; cost: number } => entry.cost !== undefined)
+      .sort((a, b) => {
+        if (a.cost !== b.cost) return a.cost - b.cost
+        const aFast = FAST_MODEL_RE.test(a.model.id) ? 0 : 1
+        const bFast = FAST_MODEL_RE.test(b.model.id) ? 0 : 1
+        return aFast - bFast
+      })
+
+    if (priced.length > 0) {
+      const best = priced[0]
+      if (sessionCost === undefined || best.cost <= sessionCost) {
+        return { providerID: best.model.providerID, id: best.model.id }
+      }
+    } else {
+      const fast = candidates.find((m) => FAST_MODEL_RE.test(m.id))
+      if (fast) {
+        return { providerID: fast.providerID, id: fast.id }
+      }
+    }
+  }
+
+  return sessionModel
+}
+
 /**
  * Off-turn automatic memory maintenance:
  *   1. Refreshes stale or touched-file records (`still_valid` / `update`).
@@ -638,9 +747,10 @@ export async function runAutoMemoryPass(params: {
   activity: SessionMemoryActivity
   options: Pick<ResolvedOptions, "autoMemory" | "memoryLlmExtract" | "memoryModel">
   generateText?: GenerateTextFn
+  listModels?: () => Promise<readonly ModelCandidate[]>
   statePath?: string
 }): Promise<{ refreshed: number; added: number; snapshot: MemoryStateSnapshot }> {
-  const { mcpClient, activity, options, generateText, statePath } = params
+  const { mcpClient, activity, options, generateText, listModels, statePath } = params
   if (!options.autoMemory) {
     const records = await fetchMemoryRecords(mcpClient)
     const snapshot = buildMemorySnapshot(records)
@@ -664,7 +774,19 @@ export async function runAutoMemoryPass(params: {
 
   let refreshed = 0
   let added = 0
-  const modelRef = options.memoryModel as Model.Ref | undefined
+  let availableModels: readonly ModelCandidate[] | undefined
+  if (options.memoryLlmExtract && generateText && !options.memoryModel && activity.sessionModel && listModels) {
+    try {
+      availableModels = await listModels()
+    } catch {
+      availableModels = undefined
+    }
+  }
+  const modelRef = resolveMemoryModel(
+    options.memoryModel,
+    activity.sessionModel,
+    availableModels,
+  ) as Model.Ref | undefined
 
   // ---- A. Staleness refresh ------------------------------------------------
   if (options.memoryLlmExtract && generateText && affected.length > 0 && editedList.length > 0) {
@@ -1068,6 +1190,12 @@ const plugin: Plugin.Plugin = {
         act.recentAssistantTexts = extractRecentAssistantTexts(
           event.messages as unknown as AnyMessage[],
         )
+        if (event.model?.providerID && event.model?.id) {
+          act.sessionModel = {
+            providerID: String(event.model.providerID),
+            id: String(event.model.id),
+          }
+        }
       }
 
       applyTailMasking(
@@ -1096,6 +1224,7 @@ const plugin: Plugin.Plugin = {
               activity: act,
               options,
               generateText: ctx.experimental?.generate?.text,
+              listModels: ctx.model?.list ? async () => (await ctx.model.list()).data : undefined,
             })
           }
         }
@@ -1168,6 +1297,7 @@ const plugin: Plugin.Plugin = {
             activity: act,
             options,
             generateText: ctx.experimental?.generate?.text,
+            listModels: ctx.model?.list ? async () => (await ctx.model.list()).data : undefined,
           })
           act.lastProcessedFingerprint = fingerprint
         } finally {

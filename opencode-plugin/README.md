@@ -26,7 +26,7 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | `pinnedTools` | `["orient","read_file","replace_file_content","write_file","search_code","verify","check"]` | Basalt tools pinned in Code Mode (`codemode: { pinned: true }`). |
 | `autoMemory` | `true` | Automatically refresh stale memories, extract candidates, stage `run_summary`, and update TUI `memory-state.json` on `experimental.idle`. |
 | `memoryLlmExtract` | `true` | Use `ctx.experimental.generate.text` for staleness verdicts and candidate extraction (`false` = deterministic `run_summary` + consolidate only). |
-| `memoryModel` | `undefined` | Optional `{ providerID, id }` model override for off-turn memory calls. |
+| `memoryModel` | `undefined` | Optional `"providerID/modelID"` or `{ providerID, id }` override for off-turn memory calls (also via `BASALT_MEMORY_MODEL`). When unset, picks the cheapest/fast chat model from the same provider as the active session model (falling back to the session model). |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
 
 ## Distribution

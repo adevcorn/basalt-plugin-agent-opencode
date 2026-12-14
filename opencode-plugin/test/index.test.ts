@@ -14,6 +14,8 @@ import plugin, {
   extractEditedPathsFromToolCall,
   findAffectedRecords,
   loadOptions,
+  parseModelRef,
+  resolveMemoryModel,
   runAutoMemoryPass,
   type AnyMessage,
   type MaskState,
@@ -66,6 +68,43 @@ describe("loadOptions", () => {
     expect(resolved.debug).toBe(false)
     expect(resolved.deterministicCompaction).toBe(true)
     expect(resolved.tail).toBe(DEFAULTS.tail)
+  })
+
+  test("parses memoryModel as string, object, or BASALT_MEMORY_MODEL env", () => {
+    expect(parseModelRef("openai/gpt-4.1-mini")).toEqual({
+      providerID: "openai",
+      id: "gpt-4.1-mini",
+    })
+    expect(parseModelRef("openrouter/anthropic/claude-3.5-haiku")).toEqual({
+      providerID: "openrouter",
+      id: "anthropic/claude-3.5-haiku",
+    })
+    expect(parseModelRef({ providerID: "anthropic", id: "claude-haiku-4-5" })).toEqual({
+      providerID: "anthropic",
+      id: "claude-haiku-4-5",
+    })
+    expect(parseModelRef("invalid-without-slash")).toBeUndefined()
+    expect(parseModelRef("")).toBeUndefined()
+
+    const fromEnv = loadOptions({}, { BASALT_MEMORY_MODEL: "google/gemini-2.5-flash" }, "/nonexistent")
+    expect(fromEnv.memoryModel).toEqual({ providerID: "google", id: "gemini-2.5-flash" })
+
+    const explicitBeatsEnv = loadOptions(
+      { memoryModel: "anthropic/claude-haiku-4-5" },
+      { BASALT_MEMORY_MODEL: "google/gemini-2.5-flash" },
+      "/nonexistent",
+    )
+    expect(explicitBeatsEnv.memoryModel).toEqual({
+      providerID: "anthropic",
+      id: "claude-haiku-4-5",
+    })
+
+    const objOption = loadOptions(
+      { memoryModel: { providerID: "openai", id: "gpt-4.1-mini" } },
+      {},
+      "/nonexistent",
+    )
+    expect(objOption.memoryModel).toEqual({ providerID: "openai", id: "gpt-4.1-mini" })
   })
 })
 
@@ -561,6 +600,88 @@ describe("auto-memory & TUI", () => {
       expect(res.snapshot.stats.stale).toBe(1)
       expect(res.snapshot.toast?.title).toBe("Basalt Memory")
       expect(res.snapshot.toast?.message).toContain("2 added, 1 refreshed")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("resolveMemoryModel honors explicit override, restricts auto-pick to same provider, and falls back to sessionModel", async () => {
+    const configured = { providerID: "openai", id: "gpt-4.1-mini" }
+    const session = { providerID: "anthropic", id: "claude-sonnet-5" }
+
+    // 1. Explicit override always wins
+    expect(
+      resolveMemoryModel(configured, session, [
+        { providerID: "anthropic", id: "claude-haiku-4-5", cost: [{ input: 0.25 }] },
+      ]),
+    ).toEqual(configured)
+
+    // 2. Picks cheapest active chat model from same provider; ignores cheaper models from other providers
+    //    and non-chat models (embeddings, audio, etc.)
+    const picked = resolveMemoryModel(undefined, session, [
+      { providerID: "google", id: "gemini-2.5-flash-lite", status: "active", enabled: true, cost: [{ input: 0.05 }] },
+      { providerID: "anthropic", id: "claude-embed-v1", status: "active", enabled: true, cost: [{ input: 0.01 }] },
+      { providerID: "anthropic", id: "claude-haiku-disabled", status: "active", enabled: false, cost: [{ input: 0.1 }] },
+      { providerID: "anthropic", id: "claude-haiku-4-5", status: "active", enabled: true, cost: [{ input: 0.8 }] },
+      { providerID: "anthropic", id: "claude-sonnet-5", status: "active", enabled: true, cost: [{ input: 3.0 }] },
+    ])
+    expect(picked).toEqual({ providerID: "anthropic", id: "claude-haiku-4-5" })
+
+    // 3. No cost metadata -> picks fast-named same-provider model
+    expect(
+      resolveMemoryModel(undefined, session, [
+        { providerID: "openai", id: "gpt-4.1-nano" },
+        { providerID: "anthropic", id: "claude-haiku-4-5" },
+      ]),
+    ).toEqual({ providerID: "anthropic", id: "claude-haiku-4-5" })
+
+    // 4. Never picks a model more expensive than sessionModel when cost metadata is known
+    expect(
+      resolveMemoryModel(
+        undefined,
+        { providerID: "anthropic", id: "claude-haiku-4-5" },
+        [
+          { providerID: "anthropic", id: "claude-opus-4", cost: [{ input: 15 }] },
+          { providerID: "anthropic", id: "claude-haiku-4-5", cost: [{ input: 0.8 }] },
+        ],
+      ),
+    ).toEqual({ providerID: "anthropic", id: "claude-haiku-4-5" })
+
+    // 5. Empty/missing models -> falls back to sessionModel; undefined sessionModel -> undefined
+    expect(resolveMemoryModel(undefined, session, [])).toEqual(session)
+    expect(resolveMemoryModel(undefined, undefined, [])).toBeUndefined()
+
+    // 6. runAutoMemoryPass passes resolved same-provider model to generateText
+    const dir = mkdtempSync(join(tmpdir(), "basalt-auto-mem-model-"))
+    try {
+      const seenModels: Array<{ providerID: string; id: string } | undefined> = []
+      const activity = createSessionMemoryActivity()
+      activity.editedPaths.add("src/app.ts")
+      activity.recentAssistantTexts.push("Switched retry backoff to jittered exponential.")
+      activity.sessionModel = { providerID: "openai", id: "gpt-5" }
+
+      await runAutoMemoryPass({
+        mcpClient: {
+          callTool: async (name) => {
+            if (name === "memory_list") return { content: JSON.stringify({ records: [] }) }
+            return { content: JSON.stringify({ status: "ok" }) }
+          },
+        },
+        activity,
+        options: { autoMemory: true, memoryLlmExtract: true },
+        listModels: async () => [
+          { providerID: "google", id: "gemini-2.5-flash", cost: [{ input: 0.05 }] },
+          { providerID: "openai", id: "gpt-4.1-mini", cost: [{ input: 0.4 }] },
+          { providerID: "openai", id: "gpt-5", cost: [{ input: 2.0 }] },
+        ],
+        generateText: async ({ model }) => {
+          seenModels.push(model)
+          return { text: "[]" }
+        },
+        statePath: join(dir, "memory-state.json"),
+      })
+
+      expect(seenModels).toEqual([{ providerID: "openai", id: "gpt-4.1-mini" }])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
