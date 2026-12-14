@@ -7,6 +7,7 @@ use basalt_plugin_sdk::prelude::*;
 
 pub const PLUGIN_NAME: &str = "opencode";
 pub const PLUGIN_VERSION: &str = "0.1.1";
+const OPENCODE_BASALT_PLUGIN_TS: &str = include_str!("../opencode-plugin/src/index.ts");
 
 basalt_plugin_meta! {
     name:         "opencode",
@@ -108,48 +109,107 @@ pub extern "C" fn basalt_agent_settings_schema() -> u64 {
 /// Pure implementation of OpenCode launch preparation for testability and guest execution.
 pub fn prepare_opencode_launch(req: &AgentLaunchRequest) -> AgentLaunchPreparation {
     let mut permissions = serde_json::Map::new();
+    let mut hide_tools: Vec<String> = if req.mcp_url.is_some() {
+        vec![
+            "read".into(),
+            "edit".into(),
+            "write".into(),
+            "patch".into(),
+            "grep".into(),
+            "glob".into(),
+            "list".into(),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    let push_unique = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_string());
+        }
+    };
+
     for tool in &req.disabled_tools {
         match tool {
             StandardTool::Read => {
                 permissions.insert("read".to_string(), serde_json::Value::String("deny".to_string()));
+                push_unique(&mut hide_tools, "read");
             }
             StandardTool::Write => {
                 permissions.insert("edit".to_string(), serde_json::Value::String("deny".to_string()));
                 permissions.insert("write".to_string(), serde_json::Value::String("deny".to_string()));
+                push_unique(&mut hide_tools, "edit");
+                push_unique(&mut hide_tools, "write");
+                push_unique(&mut hide_tools, "patch");
             }
             StandardTool::Execute => {
                 permissions.insert("bash".to_string(), serde_json::Value::String("deny".to_string()));
+                permissions.insert("shell".to_string(), serde_json::Value::String("deny".to_string()));
+                push_unique(&mut hide_tools, "bash");
+                push_unique(&mut hide_tools, "shell");
             }
             StandardTool::Question => {
                 permissions.insert("question".to_string(), serde_json::Value::String("deny".to_string()));
+                push_unique(&mut hide_tools, "question");
             }
         }
     }
 
+    permissions
+        .entry("bash".to_string())
+        .or_insert_with(|| serde_json::Value::String("ask".to_string()));
+    permissions
+        .entry("shell".to_string())
+        .or_insert_with(|| serde_json::Value::String("ask".to_string()));
+
     let mut config_json = serde_json::json!({
-        "$schema": "https://opencode.ai/config.json"
+        "$schema": "https://opencode.ai/config.json",
+        "permission": serde_json::Value::Object(permissions)
     });
 
+    let mut plugin_cfg = serde_json::json!({
+        "tail": 10,
+        "minMaskBytes": 2048,
+        "scope": "basalt",
+        "maskEveryNSteps": 1,
+        "deterministicCompaction": true,
+        "hideTools": hide_tools,
+        "directTools": [
+            "orient",
+            "read_file",
+            "replace_file_content",
+            "write_file",
+            "search_code",
+            "verify"
+        ],
+        "debug": false
+    });
     if let Some(ref url) = req.mcp_url {
-        config_json["mcp"] = serde_json::json!({
-            "basalt": {
-                "type": "remote",
-                "url": url
-            }
-        });
-    }
-
-    if !permissions.is_empty() {
-        config_json["permission"] = serde_json::Value::Object(permissions);
+        // When `mcpUrl` is configured, the embedded OpenCode plugin exposes
+        // Basalt tools natively over HTTP JSON-RPC, so `mcp.basalt` is omitted
+        // from `opencode.json` to avoid duplicate tool registration.
+        plugin_cfg["mcpUrl"] = serde_json::Value::String(url.clone());
+    } else {
+        config_json["$schema"] = serde_json::json!("https://opencode.ai/config.json");
     }
 
     AgentLaunchPreparation {
         extra_args: Vec::new(),
         env: std::collections::HashMap::new(),
-        workspace_files: vec![AgentWorkspaceFile {
-            relative_path: ".opencode/opencode.json".to_string(),
-            content: serde_json::to_string_pretty(&config_json).unwrap_or_default(),
-        }],
+        workspace_files: vec![
+            AgentWorkspaceFile {
+                relative_path: "opencode.json".to_string(),
+                content: serde_json::to_string_pretty(&config_json).unwrap_or_default(),
+            },
+            AgentWorkspaceFile {
+                relative_path: ".opencode/plugins/basalt/index.ts".to_string(),
+                content: OPENCODE_BASALT_PLUGIN_TS.to_string(),
+            },
+            AgentWorkspaceFile {
+                relative_path: ".opencode/plugins/basalt/config.json".to_string(),
+                content: serde_json::to_string_pretty(&plugin_cfg).unwrap_or_default(),
+            },
+        ],
     }
 }
 
@@ -775,25 +835,54 @@ mod tests {
     fn test_prepare_opencode_launch_permissions() {
         let req = AgentLaunchRequest {
             mcp_url: Some("http://127.0.0.1:9999".into()),
-            disabled_tools: vec![StandardTool::Read, StandardTool::Write],
+            disabled_tools: vec![
+                StandardTool::Read,
+                StandardTool::Write,
+                StandardTool::Execute,
+                StandardTool::Question,
+            ],
             model: None,
             variant: None,
             workspace_path: None,
         };
 
         let prep = prepare_opencode_launch(&req);
-        assert_eq!(prep.workspace_files.len(), 1);
-        assert_eq!(prep.workspace_files[0].relative_path, ".opencode/opencode.json");
+        assert_eq!(prep.workspace_files.len(), 3);
+        let oc = prep
+            .workspace_files
+            .iter()
+            .find(|f| f.relative_path == "opencode.json")
+            .unwrap();
 
-        let json_val: serde_json::Value = serde_json::from_str(&prep.workspace_files[0].content).unwrap();
-        assert_eq!(json_val["mcp"]["basalt"]["url"], "http://127.0.0.1:9999");
+        let json_val: serde_json::Value = serde_json::from_str(&oc.content).unwrap();
+        assert!(json_val.get("mcp").is_none());
         assert_eq!(json_val["permission"]["read"], "deny");
         assert_eq!(json_val["permission"]["edit"], "deny");
         assert_eq!(json_val["permission"]["write"], "deny");
+        assert_eq!(json_val["permission"]["bash"], "deny");
+        assert_eq!(json_val["permission"]["shell"], "deny");
+        assert_eq!(json_val["permission"]["question"], "deny");
+
+        let cfg = prep
+            .workspace_files
+            .iter()
+            .find(|f| f.relative_path == ".opencode/plugins/basalt/config.json")
+            .unwrap();
+        let cfg_val: serde_json::Value = serde_json::from_str(&cfg.content).unwrap();
+        let hidden: Vec<&str> = cfg_val["hideTools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(hidden.contains(&"bash"));
+        assert!(hidden.contains(&"shell"));
+        assert!(hidden.contains(&"question"));
     }
 
     #[test]
-    fn test_prepare_opencode_launch_no_disabled_tools() {        let req = AgentLaunchRequest {
+    fn test_prepare_opencode_launch_no_disabled_tools() {
+        let req = AgentLaunchRequest {
             mcp_url: Some("http://127.0.0.1:9999".into()),
             disabled_tools: Vec::new(),
             model: None,
@@ -802,10 +891,69 @@ mod tests {
         };
 
         let prep = prepare_opencode_launch(&req);
-        assert_eq!(prep.workspace_files.len(), 1);
-        let json_val: serde_json::Value = serde_json::from_str(&prep.workspace_files[0].content).unwrap();
-        assert_eq!(json_val["mcp"]["basalt"]["url"], "http://127.0.0.1:9999");
-        assert!(json_val.get("permission").is_none());
+        assert_eq!(prep.workspace_files.len(), 3);
+        let oc = prep
+            .workspace_files
+            .iter()
+            .find(|f| f.relative_path == "opencode.json")
+            .unwrap();
+        let json_val: serde_json::Value = serde_json::from_str(&oc.content).unwrap();
+        assert!(json_val.get("mcp").is_none());
+        assert_eq!(json_val["permission"]["bash"], "ask");
+        assert_eq!(json_val["permission"]["shell"], "ask");
+    }
+
+    #[test]
+    fn test_prepare_opencode_launch_emits_embedded_plugin_and_config() {
+        let req = AgentLaunchRequest {
+            mcp_url: Some("http://127.0.0.1:45678/mcp".into()),
+            disabled_tools: Vec::new(),
+            model: None,
+            variant: None,
+            workspace_path: None,
+        };
+
+        let prep = prepare_opencode_launch(&req);
+        let paths: Vec<&str> = prep
+            .workspace_files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "opencode.json",
+                ".opencode/plugins/basalt/index.ts",
+                ".opencode/plugins/basalt/config.json"
+            ]
+        );
+
+        let plugin_ts = &prep.workspace_files[1];
+        assert!(plugin_ts.content.contains("id: \"basalt\""));
+        assert!(!plugin_ts.content.contains("import { Plugin }"));
+        assert!(plugin_ts.content.contains("initializeAndListTools"));
+
+        let cfg_val: serde_json::Value =
+            serde_json::from_str(&prep.workspace_files[2].content).unwrap();
+        assert_eq!(cfg_val["mcpUrl"], "http://127.0.0.1:45678/mcp");
+        assert_eq!(cfg_val["scope"], "basalt");
+        assert_eq!(cfg_val["deterministicCompaction"], true);
+        assert_eq!(cfg_val["debug"], false);
+        assert_eq!(
+            cfg_val["hideTools"],
+            serde_json::json!(["read", "edit", "write", "patch", "grep", "glob", "list"])
+        );
+        assert_eq!(
+            cfg_val["directTools"],
+            serde_json::json!([
+                "orient",
+                "read_file",
+                "replace_file_content",
+                "write_file",
+                "search_code",
+                "verify"
+            ])
+        );
     }
 
     #[test]

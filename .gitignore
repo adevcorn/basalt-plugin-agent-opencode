@@ -1,2 +1,4 @@
 /target
 /Cargo.lock
+/opencode-plugin/node_modules
+

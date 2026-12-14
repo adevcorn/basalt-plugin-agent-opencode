@@ -1,0 +1,22 @@
+{
+  "name": "opencode-basalt-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Basalt parent-loop integration: native MCP tool proxy, tail-window observation masking, deterministic compaction, tool-surface scoping.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["src"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
+  }
+}
