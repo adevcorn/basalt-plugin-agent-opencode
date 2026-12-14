@@ -10,10 +10,10 @@
 //
 // Self-contained single file (only `@opencode/plugin` + Node built-ins) so
 // `plugin-agent-opencode` can embed it directly with `include_str!`.
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { Plugin } from "@opencode/plugin"
+import type { Model, Plugin } from "@opencode/plugin"
 import type { JsonSchema } from "effect"
 
 /** Diagnostics: proves the plugin loaded and setup ran when `debug: true`. */
@@ -67,6 +67,12 @@ export type Options = {
   directTools?: string[]
   /** Basalt tool names pinned in Code Mode (`codemode: { pinned: true }`). */
   pinnedTools?: string[]
+  /** Automatically refresh stale memories and capture new candidates off-turn. */
+  autoMemory?: boolean
+  /** Use ctx.experimental.generate.text for staleness verdicts and candidate extraction. */
+  memoryLlmExtract?: boolean
+  /** Optional model override (`{ providerID, id }`) for off-turn memory calls. */
+  memoryModel?: { providerID: string; id: string }
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
 }
@@ -82,6 +88,9 @@ export type ResolvedOptions = {
   hideTools: string[]
   directTools: string[]
   pinnedTools: string[]
+  autoMemory: boolean
+  memoryLlmExtract: boolean
+  memoryModel?: { providerID: string; id: string }
   debug: boolean
 }
 
@@ -96,6 +105,9 @@ export const DEFAULTS: ResolvedOptions = {
   hideTools: [...DEFAULT_HIDE_TOOLS],
   directTools: [...DEFAULT_DIRECT_TOOLS],
   pinnedTools: [...DEFAULT_PINNED_TOOLS],
+  autoMemory: true,
+  memoryLlmExtract: true,
+  memoryModel: undefined,
   debug: false,
 }
 
@@ -313,6 +325,530 @@ export function createMcpClient(
   return { request, notify, initializeAndListTools, callTool }
 }
 
+// ---- auto-memory types & helpers -------------------------------------------
+
+export type MemoryEdgeRef = {
+  target: "record" | "symbol" | "file" | "service"
+  id?: string
+  name?: string
+  path?: string
+}
+
+export type MemoryRecordBody = {
+  kind: string
+  choice?: string
+  rejected?: string
+  rationale?: string
+  rule?: string
+  cause?: string
+  consequence?: string
+  mitigation?: string
+  command?: string
+  exit_code?: number
+  changed?: string[]
+  failed?: string[]
+  passed?: string[]
+  summary?: string
+  name?: string
+  owner?: string
+}
+
+export type MemoryRecordView = {
+  id: string
+  status: string
+  importance?: number
+  valid_at_version?: number
+  body: MemoryRecordBody
+  edges?: MemoryEdgeRef[]
+  invalidation?: { paths?: string[]; symbols?: string[] }
+}
+
+export type MemoryToast = {
+  title: string
+  message: string
+  variant: "info" | "success" | "warning" | "error"
+}
+
+export type MemoryStateSnapshot = {
+  updatedAt: number
+  records: Array<{
+    id: string
+    kind: string
+    status: string
+    headline: string
+    importance: number
+    paths: string[]
+  }>
+  stats: {
+    total: number
+    stale: number
+    pending: number
+  }
+  toast?: MemoryToast
+}
+
+export type FailFixPair = {
+  tool: string
+  errorSummary: string
+  editedPaths: string[]
+}
+
+export type SessionMemoryActivity = {
+  editedPaths: Set<string>
+  lastFailure?: { tool: string; errorSummary: string; editedAtFailure: number }
+  failFixPairs: FailFixPair[]
+  passedCommands: Set<string>
+  recentAssistantTexts: string[]
+  agentWroteSummary: boolean
+  lastProcessedFingerprint: string
+  inFlight: boolean
+}
+
+export type GenerateTextFn = (input: {
+  prompt: string
+  model?: Model.Ref
+}) => Promise<{ text: string }>
+
+export function createSessionMemoryActivity(): SessionMemoryActivity {
+  return {
+    editedPaths: new Set(),
+    failFixPairs: [],
+    passedCommands: new Set(),
+    recentAssistantTexts: [],
+    agentWroteSummary: false,
+    lastProcessedFingerprint: "",
+    inFlight: false,
+  }
+}
+
+function normalizePathSlashes(p: string): string {
+  return p.replaceAll("\\", "/").replace(/^\.\//, "").trim()
+}
+
+/** Extract workspace-relative edited file paths from direct or Code Mode tool calls. */
+export function extractEditedPathsFromToolCall(toolName: string, input: unknown): string[] {
+  const paths: string[] = []
+  const pushPath = (v: unknown) => {
+    if (typeof v === "string" && v.trim()) {
+      paths.push(normalizePathSlashes(v))
+    }
+  }
+
+  if (
+    toolName === "write_file" ||
+    toolName === "replace_file_content" ||
+    toolName === "delete_file" ||
+    toolName === "basalt_write_file" ||
+    toolName === "basalt_replace_file_content" ||
+    toolName === "basalt_delete_file"
+  ) {
+    if (input && typeof input === "object") {
+      const obj = input as Record<string, unknown>
+      pushPath(obj.path)
+      pushPath(obj.file_path)
+      pushPath(obj.target_file)
+    }
+    return [...new Set(paths)]
+  }
+
+  if (toolName === "execute") {
+    const code =
+      typeof input === "string"
+        ? input
+        : input && typeof input === "object"
+          ? typeof (input as { code?: unknown }).code === "string"
+            ? ((input as { code: string }).code)
+            : JSON.stringify(input)
+          : ""
+    if (/tools\.basalt\.(write_file|replace_file_content|delete_file)/.test(code)) {
+      const regex = /"(?:path|file_path|target_file)"\s*:\s*"([^"]+)"|(?:path|file_path|target_file)\s*:\s*['"]([^'"]+)['"]/g
+      let match: RegExpExecArray | null
+      while ((match = regex.exec(code)) !== null) {
+        pushPath(match[1] ?? match[2])
+      }
+    }
+  }
+
+  return [...new Set(paths)]
+}
+
+/** Return records that are already stale or reference any file in `editedPaths`. */
+export function findAffectedRecords(
+  records: MemoryRecordView[],
+  editedPaths: ReadonlySet<string>,
+): MemoryRecordView[] {
+  if (records.length === 0) return []
+  return records.filter((rec) => {
+    if (rec.status?.toLowerCase() === "stale") return true
+    if (editedPaths.size === 0) return false
+    const edgePaths = (rec.edges ?? [])
+      .map((e) => (e.path ? normalizePathSlashes(e.path) : ""))
+      .filter(Boolean)
+    const invPaths = (rec.invalidation?.paths ?? []).map(normalizePathSlashes).filter(Boolean)
+    return [...edgePaths, ...invPaths].some((p) => editedPaths.has(p))
+  })
+}
+
+/** Strip optional markdown fences and parse a JSON array safely. */
+export function parseJsonArrayFromText<T>(raw: string): T[] {
+  const trimmed = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim()
+  const start = trimmed.indexOf("[")
+  const end = trimmed.lastIndexOf("]")
+  if (start === -1 || end <= start) return []
+  try {
+    const parsed = JSON.parse(trimmed.slice(start, end + 1))
+    return Array.isArray(parsed) ? (parsed as T[]) : []
+  } catch {
+    return []
+  }
+}
+
+/** Concise 1-line summary of a typed `MemoryRecordView` for TUI display. */
+export function formatRecordHeadline(record: MemoryRecordView): string {
+  const b = record.body ?? { kind: "unknown" }
+  const raw =
+    b.choice ??
+    b.rule ??
+    b.mitigation ??
+    b.cause ??
+    b.command ??
+    b.summary ??
+    b.name ??
+    (Array.isArray(b.changed) && b.changed.length > 0
+      ? `changed: ${b.changed.slice(0, 3).join(", ")}`
+      : undefined) ??
+    record.id
+  return String(raw).replace(/\s+/g, " ").trim().slice(0, 88)
+}
+
+function recordPaths(record: MemoryRecordView): string[] {
+  const out = new Set<string>()
+  for (const e of record.edges ?? []) {
+    if (e.path) out.add(normalizePathSlashes(e.path))
+  }
+  for (const p of record.invalidation?.paths ?? []) {
+    out.add(normalizePathSlashes(p))
+  }
+  return [...out]
+}
+
+export function buildMemorySnapshot(
+  records: MemoryRecordView[],
+  toast?: MemoryToast,
+): MemoryStateSnapshot {
+  const stale = records.filter((r) => r.status?.toLowerCase() === "stale").length
+  const pending = records.filter((r) => r.status?.toLowerCase() === "candidate").length
+  return {
+    updatedAt: Date.now(),
+    records: records.slice(0, 30).map((r) => ({
+      id: r.id,
+      kind: r.body?.kind ?? "unknown",
+      status: r.status ?? "active",
+      headline: formatRecordHeadline(r),
+      importance: typeof r.importance === "number" ? r.importance : 0.5,
+      paths: recordPaths(r),
+    })),
+    stats: {
+      total: records.length,
+      stale,
+      pending,
+    },
+    ...(toast ? { toast } : {}),
+  }
+}
+
+export function defaultMemoryStatePath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "memory-state.json")
+}
+
+export function writeMemoryStateSnapshot(
+  snapshot: MemoryStateSnapshot,
+  targetPath: string = defaultMemoryStatePath(),
+): void {
+  try {
+    writeFileSync(targetPath, JSON.stringify(snapshot, null, 2), "utf8")
+  } catch {
+    // Non-fatal: TUI snapshot is best-effort.
+  }
+}
+
+function parseToolJson<T>(res: { content: string }): T | undefined {
+  try {
+    return JSON.parse(res.content) as T
+  } catch {
+    return undefined
+  }
+}
+
+async function fetchMemoryRecords(
+  mcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool">,
+): Promise<MemoryRecordView[]> {
+  try {
+    const res = await mcpClient.callTool("memory_list", { limit: 30 })
+    const parsed = parseToolJson<{ records?: MemoryRecordView[] }>(res)
+    return Array.isArray(parsed?.records) ? parsed.records : []
+  } catch {
+    return []
+  }
+}
+
+function extractRecentAssistantTexts(messages: AnyMessage[]): string[] {
+  const texts: string[] = []
+  for (let i = messages.length - 1; i >= 0 && texts.length < 4; i--) {
+    const m = messages[i]
+    if (m?.role !== "assistant") continue
+    for (const part of partsOf(m)) {
+      if (part.type === "text" && part.text && part.text.trim()) {
+        texts.unshift(part.text.trim().slice(0, 600))
+        break
+      }
+    }
+  }
+  return texts
+}
+
+type RefreshVerdict = {
+  id: string
+  verdict: "still_valid" | "update" | "obsolete"
+  body?: Record<string, unknown>
+}
+
+type ExtractedCandidate = {
+  kind: "gotcha" | "decision" | "convention" | "build_cmd"
+  body: Record<string, unknown>
+  importance?: number
+  paths?: string[]
+}
+
+/**
+ * Off-turn automatic memory maintenance:
+ *   1. Refreshes stale or touched-file records (`still_valid` / `update`).
+ *   2. Captures high-signal `gotcha` / `decision` / `convention` candidates
+ *      (with `memory_search` deduplication).
+ *   3. Stages a deterministic `run_summary` when edits occurred without one.
+ *   4. Runs `memory_consolidate` if anything changed, and writes `memory-state.json`
+ *      for the OpenCode TUI sidebar + toast.
+ */
+export async function runAutoMemoryPass(params: {
+  mcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool">
+  activity: SessionMemoryActivity
+  options: Pick<ResolvedOptions, "autoMemory" | "memoryLlmExtract" | "memoryModel">
+  generateText?: GenerateTextFn
+  statePath?: string
+}): Promise<{ refreshed: number; added: number; snapshot: MemoryStateSnapshot }> {
+  const { mcpClient, activity, options, generateText, statePath } = params
+  if (!options.autoMemory) {
+    const records = await fetchMemoryRecords(mcpClient)
+    const snapshot = buildMemorySnapshot(records)
+    writeMemoryStateSnapshot(snapshot, statePath)
+    return { refreshed: 0, added: 0, snapshot }
+  }
+
+  const editedList = [...activity.editedPaths]
+  const records = await fetchMemoryRecords(mcpClient)
+  const affected = findAffectedRecords(records, activity.editedPaths).slice(0, 6)
+
+  let diffSnippet = ""
+  if (editedList.length > 0) {
+    try {
+      const diffRes = await mcpClient.callTool("session_diff", {})
+      diffSnippet = diffRes.content.slice(0, 2500)
+    } catch {
+      diffSnippet = `Edited files: ${editedList.join(", ")}`
+    }
+  }
+
+  let refreshed = 0
+  let added = 0
+  const modelRef = options.memoryModel as Model.Ref | undefined
+
+  // ---- A. Staleness refresh ------------------------------------------------
+  if (options.memoryLlmExtract && generateText && affected.length > 0 && editedList.length > 0) {
+    try {
+      const prompt = [
+        "You maintain workspace memory records after code edits.",
+        "Given the edited files, diff summary, and potentially affected memory records,",
+        'classify each record as "still_valid", "update" (with updated typed `body`), or "obsolete".',
+        'Return ONLY a JSON array: [{"id":"...","verdict":"still_valid|update|obsolete","body":{...}}].',
+        "",
+        `Edited files: ${editedList.join(", ")}`,
+        diffSnippet ? `Diff:\n${diffSnippet}` : "",
+        `Records:\n${JSON.stringify(
+          affected.map((r) => ({ id: r.id, status: r.status, body: r.body, edges: r.edges })),
+        )}`,
+      ]
+        .filter(Boolean)
+        .join("\n")
+
+      const out = await generateText({ prompt, ...(modelRef ? { model: modelRef } : {}) })
+      const verdicts = parseJsonArrayFromText<RefreshVerdict>(out.text)
+      for (const v of verdicts) {
+        const orig = affected.find((r) => r.id === v.id)
+        if (!orig) continue
+        if (v.verdict === "still_valid") {
+          await mcpClient.callTool("memory_write", {
+            id: orig.id,
+            kind: orig.body.kind,
+            body: orig.body,
+            ...(typeof orig.importance === "number" ? { importance: orig.importance } : {}),
+            ...(orig.edges ? { edges: orig.edges } : {}),
+            ...(orig.invalidation ? { invalidation: orig.invalidation } : {}),
+          })
+          refreshed++
+        } else if (v.verdict === "update" && v.body && typeof v.body === "object") {
+          await mcpClient.callTool("memory_write", {
+            id: orig.id,
+            kind: orig.body.kind,
+            body: { ...orig.body, ...v.body, kind: orig.body.kind },
+            ...(typeof orig.importance === "number" ? { importance: orig.importance } : {}),
+            ...(orig.edges ? { edges: orig.edges } : {}),
+            ...(orig.invalidation ? { invalidation: orig.invalidation } : {}),
+          })
+          refreshed++
+        }
+      }
+    } catch {
+      // Non-fatal: keep session idle clean.
+    }
+  }
+
+  // ---- B. High-signal candidate capture (with dedup) -----------------------
+  if (
+    options.memoryLlmExtract &&
+    generateText &&
+    (activity.failFixPairs.length > 0 ||
+      (editedList.length > 0 && activity.recentAssistantTexts.length > 0))
+  ) {
+    try {
+      const prompt = [
+        "Extract ONLY high-signal, durable workspace memory candidates from this work.",
+        "Return [] for routine edits, typos, or trivial syntax fixes.",
+        "Allowed kinds and typed `body` fields:",
+        '- "gotcha": { cause, consequence, mitigation }',
+        '- "decision": { choice, rejected, rationale }',
+        '- "convention": { rule }',
+        '- "build_cmd": { command, exit_code }',
+        'Return ONLY a JSON array (max 3 items): [{"kind":"...","body":{...},"importance":0.8,"paths":["..."]}].',
+        "",
+        editedList.length > 0 ? `Edited files: ${editedList.join(", ")}` : "",
+        activity.failFixPairs.length > 0
+          ? `Failure->Fix events:\n${JSON.stringify(activity.failFixPairs.slice(-3))}`
+          : "",
+        activity.recentAssistantTexts.length > 0
+          ? `Recent reasoning:\n${activity.recentAssistantTexts.join("\n---\n")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n")
+
+      const out = await generateText({ prompt, ...(modelRef ? { model: modelRef } : {}) })
+      const candidates = parseJsonArrayFromText<ExtractedCandidate>(out.text).slice(0, 3)
+
+      for (const cand of candidates) {
+        if (!cand?.kind || !cand?.body || typeof cand.body !== "object") continue
+        const targetPaths = (Array.isArray(cand.paths) && cand.paths.length > 0
+          ? cand.paths
+          : editedList
+        )
+          .map(normalizePathSlashes)
+          .filter(Boolean)
+          .slice(0, 8)
+        const queryText = formatRecordHeadline({
+          id: "",
+          status: "candidate",
+          body: { kind: cand.kind, ...(cand.body as Record<string, unknown>) } as MemoryRecordBody,
+        })
+
+        let existingId: string | undefined
+        try {
+          const searchRes = await mcpClient.callTool("memory_search", {
+            query: queryText,
+            kind: cand.kind,
+            limit: 2,
+            force: true,
+          })
+          const parsedSearch = parseToolJson<{ results?: MemoryRecordView[] }>(searchRes)
+          const first = parsedSearch?.results?.[0]
+          if (
+            first &&
+            formatRecordHeadline(first).toLowerCase() === queryText.toLowerCase()
+          ) {
+            existingId = first.id
+          }
+        } catch {
+          // Dedup search failed; proceed with new candidate write.
+        }
+
+        await mcpClient.callTool("memory_write", {
+          ...(existingId ? { id: existingId } : {}),
+          kind: cand.kind,
+          body: { ...cand.body, kind: cand.kind },
+          importance:
+            typeof cand.importance === "number"
+              ? Math.max(0.1, Math.min(1.0, cand.importance))
+              : 0.75,
+          edges: targetPaths.map((p) => ({ target: "file", path: p })),
+          ...(targetPaths.length > 0 ? { invalidation: { paths: targetPaths } } : {}),
+        })
+        added++
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  // ---- C. Deterministic run_summary fallback -------------------------------
+  if (editedList.length > 0 && !activity.agentWroteSummary) {
+    try {
+      await mcpClient.callTool("memory_write", {
+        kind: "run_summary",
+        body: {
+          kind: "run_summary",
+          changed: editedList.slice(0, 20),
+          passed: [...activity.passedCommands].slice(0, 5),
+        },
+        importance: 0.4,
+        edges: editedList.slice(0, 10).map((p) => ({ target: "file", path: p })),
+        invalidation: { paths: editedList.slice(0, 10) },
+      })
+      activity.agentWroteSummary = true
+      added++
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  // ---- D. Consolidate & persist TUI snapshot -------------------------------
+  if (refreshed > 0 || added > 0) {
+    try {
+      await mcpClient.callTool("memory_consolidate", { scope: "all" })
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  const updatedRecords = await fetchMemoryRecords(mcpClient)
+  const parts: string[] = []
+  if (added > 0) parts.push(`${added} added`)
+  if (refreshed > 0) parts.push(`${refreshed} refreshed`)
+  const toast: MemoryToast | undefined =
+    parts.length > 0
+      ? {
+          title: "Basalt Memory",
+          message: `${parts.join(", ")} (${updatedRecords.length} total)`,
+          variant: "success",
+        }
+      : undefined
+
+  const snapshot = buildMemorySnapshot(updatedRecords, toast)
+  writeMemoryStateSnapshot(snapshot, statePath)
+  return { refreshed, added, snapshot }
+}
+
 function measureMessagesChars(messages: AnyMessage[]): number {
   let total = 0
   for (const m of messages) {
@@ -437,8 +973,18 @@ const plugin: Plugin.Plugin = {
   async setup(ctx) {
     const options = loadOptions(ctx.options)
     const state = new Map<string, MaskState>()
+    const memorySessions = new Map<string, SessionMemoryActivity>()
     const basaltToolNames = new Set<string>()
     let contextHookCalls = 0
+
+    const getActivity = (sessionID: string): SessionMemoryActivity => {
+      let act = memorySessions.get(sessionID)
+      if (!act) {
+        act = createSessionMemoryActivity()
+        memorySessions.set(sessionID, act)
+      }
+      return act
+    }
 
     // ---- 0. Connect to BASALT_MCP_URL & proxy tools natively ---------------
     let mcpConnected = false
@@ -450,6 +996,10 @@ const plugin: Plugin.Plugin = {
         mcpClient = createMcpClient(options.mcpUrl)
         mcpTools = await mcpClient.initializeAndListTools()
         mcpConnected = true
+        if (options.autoMemory) {
+          const initial = await fetchMemoryRecords(mcpClient)
+          writeMemoryStateSnapshot(buildMemorySnapshot(initial))
+        }
       } catch (err) {
         console.error("[basalt] failed to initialize MCP tool proxy:", err)
       }
@@ -513,6 +1063,13 @@ const plugin: Plugin.Plugin = {
         delete event.tools[name]
       }
 
+      if (options.autoMemory) {
+        const act = getActivity(event.sessionID)
+        act.recentAssistantTexts = extractRecentAssistantTexts(
+          event.messages as unknown as AnyMessage[],
+        )
+      }
+
       applyTailMasking(
         {
           sessionID: event.sessionID,
@@ -531,10 +1088,98 @@ const plugin: Plugin.Plugin = {
         event.result = {
           summary: digest(event.messages as unknown as AnyMessage[]),
         }
+        if (options.autoMemory && mcpClient && mcpConnected) {
+          const act = getActivity(event.sessionID)
+          if (act.editedPaths.size > 0 || act.failFixPairs.length > 0) {
+            void runAutoMemoryPass({
+              mcpClient,
+              activity: act,
+              options,
+              generateText: ctx.experimental?.generate?.text,
+            })
+          }
+        }
       })
     }
 
-    return () => state.clear()
+    // ---- 3. Auto-memory tracking & off-turn idle maintenance --------------
+    if (options.autoMemory && mcpClient && mcpConnected) {
+      await ctx.tool.hook("execute.after", (event) => {
+        const act = getActivity(event.sessionID)
+        for (const p of extractEditedPathsFromToolCall(event.tool, event.input)) {
+          act.editedPaths.add(p)
+          act.agentWroteSummary = false
+        }
+
+        if (event.tool === "write_handoff" || event.tool === "basalt_write_handoff") {
+          act.agentWroteSummary = true
+        }
+        if (event.tool === "memory_write" || event.tool === "basalt_memory_write") {
+          const inp = event.input as { kind?: unknown } | undefined
+          if (inp?.kind === "run_summary") act.agentWroteSummary = true
+        }
+
+        const isCheckTool =
+          event.tool === "verify" ||
+          event.tool === "check" ||
+          event.tool === "shell" ||
+          event.tool === "execute"
+        if (isCheckTool) {
+          if (event.status === "error") {
+            act.lastFailure = {
+              tool: event.tool,
+              errorSummary: event.error.message.slice(0, 400),
+              editedAtFailure: act.editedPaths.size,
+            }
+          } else if (event.status === "completed") {
+            const cmdLabel =
+              event.tool === "shell" &&
+              event.input &&
+              typeof event.input === "object" &&
+              "command" in event.input
+                ? String((event.input as { command?: unknown }).command ?? "shell")
+                : event.tool
+            act.passedCommands.add(cmdLabel.slice(0, 120))
+            if (act.lastFailure && act.editedPaths.size > 0) {
+              act.failFixPairs.push({
+                tool: act.lastFailure.tool,
+                errorSummary: act.lastFailure.errorSummary,
+                editedPaths: [...act.editedPaths].slice(-5),
+              })
+              act.lastFailure = undefined
+            }
+          }
+        }
+      })
+
+      await ctx.session.hook("experimental.idle", async (event) => {
+        const act = getActivity(event.sessionID)
+        if (act.inFlight) return
+        const fingerprint = JSON.stringify({
+          edited: [...act.editedPaths].sort(),
+          fixes: act.failFixPairs.length,
+          summary: act.agentWroteSummary,
+        })
+        if (fingerprint === act.lastProcessedFingerprint) return
+        act.inFlight = true
+        try {
+          await runAutoMemoryPass({
+            mcpClient: mcpClient!,
+            activity: act,
+            options,
+            generateText: ctx.experimental?.generate?.text,
+          })
+          act.lastProcessedFingerprint = fingerprint
+        } finally {
+          act.inFlight = false
+        }
+      })
+    }
+
+    return () => {
+      state.clear()
+      memorySessions.clear()
+    }
   },
 }
 

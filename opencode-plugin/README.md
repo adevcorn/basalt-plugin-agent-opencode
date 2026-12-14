@@ -4,8 +4,9 @@ Basalt integration for OpenCode (**`basalt open --agent opencode .`** and manage
 
 1. **Native Basalt tool proxy** (`ctx.tool.transform`): connects to `BASALT_MCP_URL` via HTTP JSON-RPC (`initialize` + `tools/list` + `tools/call`) and registers Basalt's session tools natively in OpenCode (so `mcp.basalt` does not need to be duplicated in `opencode.json`).
 2. **Built-in tool scoping** (`hideTools`): removes overlapping OpenCode built-ins (`read`, `edit`, `write`, `patch`, `grep`, `glob`, `list` by default) while keeping `bash` governed by `opencode.json` permissions.
-3. **Tail-window observation masking** (`context` hook): implements the Complexity-Trap strategy (arXiv 2508.21433) — keeps the last `tail` assistant steps verbatim and replaces older Basalt tool outputs with placeholders pointing back to `orient` / `read_file(delta)`. Tracks `maskedThrough` per session so intermediate turns between `maskEveryNSteps` advances preserve provider prompt caches.
+3. **Cache-safe bulk observation masking** (`context` hook): keeps the prompt prefix strictly append-only until `maskThresholdChars` (default `480000` chars), then performs a bulk sweep up to `tail` steps from the end.
 4. **Deterministic compaction** (`compaction` hook): supplies `event.result.summary` with a zero-LLM-call digest (goal echo, tool-usage ledger, files touched, last assistant state).
+5. **Automatic workspace memory + TUI sidebar/toasts** (`execute.after`, `experimental.idle`, `tui.tsx`): tracks edited files and fail→fix pairs off-turn, refreshes affected/stale records (`memory_write`), extracts high-signal `gotcha`/`decision`/`convention` candidates with `memory_search` dedup, stages deterministic `run_summary`, consolidates (`memory_consolidate`), and renders a live `sidebar.content` memory list + toast notifications in OpenCode's TUI.
 
 ## Options
 
@@ -23,11 +24,14 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | `hideTools` | `["read","edit","write","patch","grep","glob","list"]` | Tool names removed from the request entirely. |
 | `directTools` | `[]` | Basalt tools promoted to top-level (`codemode: false`); empty by default so all Basalt tools stay in Code Mode. |
 | `pinnedTools` | `["orient","read_file","replace_file_content","write_file","search_code","verify","check"]` | Basalt tools pinned in Code Mode (`codemode: { pinned: true }`). |
+| `autoMemory` | `true` | Automatically refresh stale memories, extract candidates, stage `run_summary`, and update TUI `memory-state.json` on `experimental.idle`. |
+| `memoryLlmExtract` | `true` | Use `ctx.experimental.generate.text` for staleness verdicts and candidate extraction (`false` = deterministic `run_summary` + consolidate only). |
+| `memoryModel` | `undefined` | Optional `{ providerID, id }` model override for off-turn memory calls. |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
 
 ## Distribution
 
-`src/index.ts` is self-contained (only `@opencode/plugin` and Node built-ins) and embedded into `plugin-agent-opencode` (`src/lib.rs`) via `include_str!`. When `basalt open --agent opencode .` or a managed session launches OpenCode with `plugin-agent-opencode` installed, Basalt materializes `.opencode/plugins/basalt/index.ts` and `.opencode/plugins/basalt/config.json` into the shadow workspace automatically.
+`src/index.ts` and `src/tui.tsx` are self-contained (type-only `@opencode/plugin` + Node built-ins) and embedded into `plugin-agent-opencode` (`src/lib.rs`) via `include_str!`. When `basalt open --agent opencode .` or a managed session launches OpenCode with `plugin-agent-opencode` installed, Basalt materializes `.opencode/plugins/basalt/{index.ts,tui.tsx,config.json}` into the shadow workspace automatically.
 
 ## Development & Tests
 

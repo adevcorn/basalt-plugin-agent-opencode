@@ -1,18 +1,23 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, mock, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin, {
   applyTailMasking,
   createMcpClient,
+  createSessionMemoryActivity,
   DEFAULTS,
   DEFAULT_DIRECT_TOOLS,
   DEFAULT_HIDE_TOOLS,
   DEFAULT_PINNED_TOOLS,
   digest,
+  extractEditedPathsFromToolCall,
+  findAffectedRecords,
   loadOptions,
+  runAutoMemoryPass,
   type AnyMessage,
   type MaskState,
+  type MemoryRecordView,
 } from "../src/index"
 
 describe("loadOptions", () => {
@@ -323,6 +328,7 @@ describe("digest & setup", () => {
           })
           return { dispose: async () => {} }
         },
+        hook: async () => ({ dispose: async () => {} }),
       },
       session: {
         hook: async (name: string) => {
@@ -391,7 +397,9 @@ describe("digest & setup", () => {
         session: {
           hook: async () => ({ dispose: async () => {} }),
         },
+        tool_hook_noop: undefined,
       }
+      mockCtx.tool.hook = async () => ({ dispose: async () => {} })
 
       const cleanup = await plugin.setup(mockCtx)
       const orient = addedTools.find((t) => t.name === "orient")
@@ -403,6 +411,248 @@ describe("digest & setup", () => {
       if (typeof cleanup === "function") await cleanup()
     } finally {
       globalThis.fetch = originalFetch
+    }
+  })
+})
+
+describe("auto-memory & TUI", () => {
+  test("extractEditedPathsFromToolCall handles direct tools and Code Mode execute", () => {
+    expect(
+      extractEditedPathsFromToolCall("replace_file_content", { path: "./src\\lib.rs" }),
+    ).toEqual(["src/lib.rs"])
+
+    expect(
+      extractEditedPathsFromToolCall("execute", {
+        code: `
+          await tools.basalt.replace_file_content({ path: "src/a.ts", target_content: "x", replacement_content: "y" });
+          await tools.basalt.write_file({ file_path: "src/b.ts", content: "hi" });
+        `,
+      }),
+    ).toEqual(["src/a.ts", "src/b.ts"])
+
+    expect(
+      extractEditedPathsFromToolCall("execute", {
+        code: `await tools.browser.click({ selector: "button" })`,
+      }),
+    ).toEqual([])
+  })
+
+  test("findAffectedRecords matches stale records and edge/invalidation paths", () => {
+    const records: MemoryRecordView[] = [
+      {
+        id: "r1",
+        status: "stale",
+        body: { kind: "decision", choice: "old choice" },
+      },
+      {
+        id: "r2",
+        status: "active",
+        body: { kind: "gotcha", cause: "race" },
+        edges: [{ target: "file", path: "src/auth.ts" }],
+      },
+      {
+        id: "r3",
+        status: "active",
+        body: { kind: "convention", rule: "unrelated" },
+        invalidation: { paths: ["src/other.ts"] },
+      },
+    ]
+
+    const affected = findAffectedRecords(records, new Set(["src/auth.ts"]))
+    expect(affected.map((r) => r.id)).toEqual(["r1", "r2"])
+  })
+
+  test("runAutoMemoryPass refreshes stale records, deduplicates new candidates, writes run_summary, consolidates, and updates memory-state.json", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "basalt-auto-mem-"))
+    try {
+      const statePath = join(dir, "memory-state.json")
+      const calls: Array<{ name: string; args: Record<string, unknown> }> = []
+      const existingRecords: MemoryRecordView[] = [
+        {
+          id: "dec-1",
+          status: "stale",
+          importance: 0.9,
+          body: { kind: "decision", choice: "Use JWT", rationale: "stateless" },
+          edges: [{ target: "file", path: "src/auth.ts" }],
+          invalidation: { paths: ["src/auth.ts"] },
+        },
+        {
+          id: "gotcha-existing",
+          status: "active",
+          importance: 0.8,
+          body: { kind: "gotcha", cause: "Missing await on token verify", mitigation: "await verify()" },
+          edges: [{ target: "file", path: "src/auth.ts" }],
+        },
+      ]
+
+      const mockMcp = {
+        callTool: async (name: string, args: unknown) => {
+          const rec = (args ?? {}) as Record<string, unknown>
+          calls.push({ name, args: rec })
+          if (name === "memory_list") {
+            return { content: JSON.stringify({ status: "ok", records: existingRecords }) }
+          }
+          if (name === "session_diff") {
+            return { content: JSON.stringify({ files: ["src/auth.ts"] }) }
+          }
+          if (name === "memory_search") {
+            return {
+              content: JSON.stringify({
+                status: "ok",
+                results: [existingRecords[1]],
+              }),
+            }
+          }
+          return { content: JSON.stringify({ status: "ok" }) }
+        },
+      }
+
+      let genCount = 0
+      const mockGenerate = async () => {
+        genCount++
+        if (genCount === 1) {
+          // Staleness verdict for dec-1
+          return {
+            text: JSON.stringify([{ id: "dec-1", verdict: "still_valid" }]),
+          }
+        }
+        // Candidate extraction (matches existing gotcha -> should reuse id)
+        return {
+          text: JSON.stringify([
+            {
+              kind: "gotcha",
+              body: { cause: "Missing await on token verify", mitigation: "await verify()" },
+              importance: 0.85,
+              paths: ["src/auth.ts"],
+            },
+          ]),
+        }
+      }
+
+      const activity = createSessionMemoryActivity()
+      activity.editedPaths.add("src/auth.ts")
+      activity.passedCommands.add("verify")
+      activity.failFixPairs.push({
+        tool: "verify",
+        errorSummary: "TypeError in auth.ts",
+        editedPaths: ["src/auth.ts"],
+      })
+      activity.recentAssistantTexts.push("Added missing await on verify() call.")
+
+      const res = await runAutoMemoryPass({
+        mcpClient: mockMcp,
+        activity,
+        options: { autoMemory: true, memoryLlmExtract: true },
+        generateText: mockGenerate,
+        statePath,
+      })
+
+      expect(res.refreshed).toBe(1)
+      expect(res.added).toBe(2) // 1 gotcha (deduped) + 1 run_summary
+
+      const writes = calls.filter((c) => c.name === "memory_write")
+      expect(writes.length).toBe(3)
+      expect(writes[0].args.id).toBe("dec-1")
+      expect(writes[1].args.id).toBe("gotcha-existing")
+      expect(writes[2].args.kind).toBe("run_summary")
+      expect(calls.some((c) => c.name === "memory_consolidate")).toBe(true)
+
+      expect(res.snapshot.stats.total).toBe(2)
+      expect(res.snapshot.stats.stale).toBe(1)
+      expect(res.snapshot.toast?.title).toBe("Basalt Memory")
+      expect(res.snapshot.toast?.message).toContain("2 added, 1 refreshed")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("tui setup loads memory-state.json, registers sidebar slot, and emits toast on update", async () => {
+    const jsxStub = (type: unknown, props: unknown) => ({ type, props })
+    mock.module("react/jsx-dev-runtime", () => ({ jsxDEV: jsxStub, Fragment: "Fragment" }))
+    mock.module("react/jsx-runtime", () => ({ jsx: jsxStub, jsxs: jsxStub, Fragment: "Fragment" }))
+    const { createTuiSetup } = await import("../src/tui")
+
+    const dir = mkdtempSync(join(tmpdir(), "basalt-tui-"))
+    try {
+      const statePath = join(dir, "memory-state.json")
+      writeFileSync(
+        statePath,
+        JSON.stringify({
+          updatedAt: 100,
+          records: [
+            {
+              id: "r1",
+              kind: "decision",
+              status: "active",
+              headline: "Use Code Mode",
+              importance: 0.9,
+              paths: [],
+            },
+          ],
+          stats: { total: 1, stale: 0, pending: 0 },
+        }),
+      )
+
+      const storeValue: any = {
+        updatedAt: 0,
+        records: [],
+        stats: { total: 0, stale: 0, pending: 0 },
+      }
+      const toasts: Array<{ title?: string; message: string; variant?: string }> = []
+      const slots: Array<{ append?: string; render?: () => any }> = []
+      let listenCb: ((ev: { details: { type: string } }) => void) | undefined
+
+      const mockTuiCtx: any = {
+        storage: {
+          memory: (_key: string) => [
+            storeValue,
+            (mutator: (draft: any) => void) => mutator(storeValue),
+          ],
+        },
+        data: {
+          listen: (cb: (ev: { details: { type: string } }) => void) => {
+            listenCb = cb
+            return () => {}
+          },
+        },
+        ui: {
+          toast: {
+            show: (t: { title?: string; message: string; variant?: string }) => toasts.push(t),
+          },
+          slot: (claim: { append?: string; render?: () => any }) => {
+            slots.push(claim)
+            return () => {}
+          },
+        },
+      }
+
+      const cleanup = createTuiSetup(statePath)(mockTuiCtx)
+      expect(slots.length).toBe(1)
+      expect(slots[0].append).toBe("sidebar.content")
+      expect(storeValue.stats.total).toBe(1)
+      expect(toasts.length).toBe(0) // startup load is silent
+
+      const rendered = slots[0].render?.()
+      expect(rendered?.type).toBe("box")
+
+      // Update snapshot with toast and simulate idle event
+      writeFileSync(
+        statePath,
+        JSON.stringify({
+          updatedAt: 200,
+          records: storeValue.records,
+          stats: { total: 1, stale: 0, pending: 1 },
+          toast: { title: "Basalt Memory", message: "1 added", variant: "success" },
+        }),
+      )
+      listenCb?.({ details: { type: "session.idle" } })
+      expect(toasts.length).toBe(1)
+      expect(toasts[0].message).toBe("1 added")
+      expect(storeValue.stats.pending).toBe(1)
+
+      cleanup()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

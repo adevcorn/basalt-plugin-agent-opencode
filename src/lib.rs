@@ -8,6 +8,7 @@ use basalt_plugin_sdk::prelude::*;
 pub const PLUGIN_NAME: &str = "opencode";
 pub const PLUGIN_VERSION: &str = "0.1.1";
 const OPENCODE_BASALT_PLUGIN_TS: &str = include_str!("../opencode-plugin/src/index.ts");
+const OPENCODE_BASALT_TUI_TSX: &str = include_str!("../opencode-plugin/src/tui.tsx");
 
 basalt_plugin_meta! {
     name:         "opencode",
@@ -185,6 +186,8 @@ pub fn prepare_opencode_launch(req: &AgentLaunchRequest) -> AgentLaunchPreparati
             "verify",
             "check"
         ],
+        "autoMemory": true,
+        "memoryLlmExtract": true,
         "debug": false
     });
     if let Some(ref url) = req.mcp_url {
@@ -207,6 +210,10 @@ pub fn prepare_opencode_launch(req: &AgentLaunchRequest) -> AgentLaunchPreparati
             AgentWorkspaceFile {
                 relative_path: ".opencode/plugins/basalt/index.ts".to_string(),
                 content: OPENCODE_BASALT_PLUGIN_TS.to_string(),
+            },
+            AgentWorkspaceFile {
+                relative_path: ".opencode/plugins/basalt/tui.tsx".to_string(),
+                content: OPENCODE_BASALT_TUI_TSX.to_string(),
             },
             AgentWorkspaceFile {
                 relative_path: ".opencode/plugins/basalt/config.json".to_string(),
@@ -850,7 +857,7 @@ mod tests {
         };
 
         let prep = prepare_opencode_launch(&req);
-        assert_eq!(prep.workspace_files.len(), 3);
+        assert_eq!(prep.workspace_files.len(), 4);
         let oc = prep
             .workspace_files
             .iter()
@@ -894,7 +901,7 @@ mod tests {
         };
 
         let prep = prepare_opencode_launch(&req);
-        assert_eq!(prep.workspace_files.len(), 3);
+        assert_eq!(prep.workspace_files.len(), 4);
         let oc = prep
             .workspace_files
             .iter()
@@ -927,6 +934,7 @@ mod tests {
             vec![
                 "opencode.json",
                 ".opencode/plugins/basalt/index.ts",
+                ".opencode/plugins/basalt/tui.tsx",
                 ".opencode/plugins/basalt/config.json"
             ]
         );
@@ -936,12 +944,18 @@ mod tests {
         assert!(!plugin_ts.content.contains("import { Plugin }"));
         assert!(plugin_ts.content.contains("initializeAndListTools"));
 
+        let tui_tsx = &prep.workspace_files[2];
+        assert!(tui_tsx.content.contains("sidebar.content"));
+        assert!(tui_tsx.content.contains("memory-state.json"));
+
         let cfg_val: serde_json::Value =
-            serde_json::from_str(&prep.workspace_files[2].content).unwrap();
+            serde_json::from_str(&prep.workspace_files[3].content).unwrap();
         assert_eq!(cfg_val["mcpUrl"], "http://127.0.0.1:45678/mcp");
         assert_eq!(cfg_val["scope"], "basalt");
         assert_eq!(cfg_val["maskThresholdChars"], 480000);
         assert_eq!(cfg_val["deterministicCompaction"], true);
+        assert_eq!(cfg_val["autoMemory"], true);
+        assert_eq!(cfg_val["memoryLlmExtract"], true);
         assert_eq!(cfg_val["debug"], false);
         assert_eq!(
             cfg_val["hideTools"],
