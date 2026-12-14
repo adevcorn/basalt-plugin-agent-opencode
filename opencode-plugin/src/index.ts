@@ -96,6 +96,14 @@ export type Options = {
   immuneModel?: ModelRefOption | string
   /** How off-turn immune findings are surfaced: `"warn"` (TUI sidebar + toast) or `"steer"`. */
   immuneAction?: "warn" | "steer"
+  /** Render live Basalt Session dashboard (staged files, verify badge, checkpoints, peers) in TUI. */
+  sessionDashboard?: boolean
+  /** Run zero-token `check` automatically when edits settle on `experimental.idle` (default false). */
+  autoCheckOnIdle?: boolean
+  /** How failed idle `check` is surfaced: `"warn"` (sidebar + toast) or `"steer"` (also notifies agent). */
+  autoCheckAction?: "warn" | "steer"
+  /** Automatically deliver Basalt steers via `ctx.session.synthetic` without manual polling (default true). */
+  autoSteerDelivery?: boolean
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
 }
@@ -117,6 +125,10 @@ export type ResolvedOptions = {
   immunePeer: boolean
   immuneModel?: ModelRefOption
   immuneAction: "warn" | "steer"
+  sessionDashboard: boolean
+  autoCheckOnIdle: boolean
+  autoCheckAction: "warn" | "steer"
+  autoSteerDelivery: boolean
   debug: boolean
 }
 
@@ -137,6 +149,10 @@ export const DEFAULTS: ResolvedOptions = {
   immunePeer: false,
   immuneModel: undefined,
   immuneAction: "warn",
+  sessionDashboard: true,
+  autoCheckOnIdle: false,
+  autoCheckAction: "warn",
+  autoSteerDelivery: true,
   debug: false,
 }
 
@@ -266,12 +282,35 @@ export function loadOptions(
 
   const immuneAction: "warn" | "steer" = rawMerged.immuneAction === "steer" ? "steer" : "warn"
 
+  const autoCheckExplicitlySet =
+    fileOptions.autoCheckOnIdle !== undefined ||
+    envOptions.autoCheckOnIdle !== undefined ||
+    (ctxOptions as Partial<Options> | undefined)?.autoCheckOnIdle !== undefined
+  const envAutoCheckFlag = env.BASALT_AUTO_CHECK?.trim().toLowerCase()
+  const autoCheckOnIdle = autoCheckExplicitlySet
+    ? Boolean(rawMerged.autoCheckOnIdle)
+    : envAutoCheckFlag === "1" || envAutoCheckFlag === "true"
+
+  const autoCheckActionExplicitlySet =
+    fileOptions.autoCheckAction !== undefined ||
+    envOptions.autoCheckAction !== undefined ||
+    (ctxOptions as Partial<Options> | undefined)?.autoCheckAction !== undefined
+  const envAutoCheckAction = env.BASALT_AUTO_CHECK_ACTION?.trim().toLowerCase()
+  const rawAutoCheckAction = autoCheckActionExplicitlySet
+    ? String(rawMerged.autoCheckAction ?? "").trim().toLowerCase()
+    : envAutoCheckAction ?? String(rawMerged.autoCheckAction ?? "").trim().toLowerCase()
+  const autoCheckAction: "warn" | "steer" = rawAutoCheckAction === "steer" ? "steer" : "warn"
+
   const merged: ResolvedOptions = {
     ...rawMerged,
     memoryModel,
     immunePeer,
     immuneModel,
     immuneAction,
+    sessionDashboard: Boolean(rawMerged.sessionDashboard),
+    autoCheckOnIdle,
+    autoCheckAction,
+    autoSteerDelivery: Boolean(rawMerged.autoSteerDelivery),
   }
 
   if (!merged.mcpUrl && env.BASALT_MCP_URL) {
@@ -485,6 +524,48 @@ export type ImmuneStateSnapshot = {
   toast?: MemoryToast
 }
 
+export type SessionStagedFile = {
+  path: string
+  kind: "created" | "modified" | "deleted"
+  additions: number
+  deletions: number
+  conflict: boolean
+}
+
+export type SessionPeerView = {
+  sessionId: string
+  name: string
+  status: string
+}
+
+export type SessionVerifyState = {
+  status: "idle" | "passed" | "failed"
+  tool?: string
+  errorCount: number
+  summary?: string
+}
+
+export type SessionStateSnapshot = {
+  updatedAt: number
+  staged: {
+    count: number
+    additions: number
+    deletions: number
+    conflicts: number
+    files: SessionStagedFile[]
+  }
+  verify: SessionVerifyState
+  checkpoints: {
+    count: number
+    latestLabel?: string
+  }
+  peers: {
+    active: SessionPeerView[]
+    conflicts: number
+  }
+  toast?: MemoryToast
+}
+
 export type FailFixPair = {
   tool: string
   errorSummary: string
@@ -503,12 +584,25 @@ export type SessionMemoryActivity = {
   inFlight: boolean
   lastImmuneFingerprint: string
   immuneInFlight: boolean
+  lastVerify: SessionVerifyState
+  lastCheckFingerprint: string
+  lastKnownPeerConflicts: number
+  sessionInFlight: boolean
+  deliveredSteers: Set<string>
 }
 
 export type GenerateTextFn = (input: {
   prompt: string
   model?: Model.Ref
 }) => Promise<{ text: string }>
+
+export type SendSyntheticFn = (input: {
+  sessionID: string
+  text: string
+  description?: string
+  delivery?: "steer" | "queue"
+  resume?: boolean
+}) => Promise<unknown>
 
 export function createSessionMemoryActivity(): SessionMemoryActivity {
   return {
@@ -521,6 +615,130 @@ export function createSessionMemoryActivity(): SessionMemoryActivity {
     inFlight: false,
     lastImmuneFingerprint: "",
     immuneInFlight: false,
+    lastVerify: { status: "idle", errorCount: 0 },
+    lastCheckFingerprint: "",
+    lastKnownPeerConflicts: 0,
+    sessionInFlight: false,
+    deliveredSteers: new Set(),
+  }
+}
+
+/** Extract steers from Basalt JSON (`{ steers: [...] }`) or `[steer] ...` plain text lines. */
+export function extractSteersFromContent(content: string): string[] {
+  const trimmed = (content || "").trim()
+  if (!trimmed) return []
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { steers?: unknown }
+      if (parsed && Array.isArray(parsed.steers)) {
+        return parsed.steers
+          .map((s) => (typeof s === "string" ? s.trim() : ""))
+          .filter(Boolean)
+      }
+    } catch {
+      // Fall through to plain-text line scanning.
+    }
+  }
+
+  const out: string[] = []
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (line.startsWith("[steer] ")) {
+      const msg = line.slice("[steer] ".length).trim()
+      if (msg) out.push(msg)
+    }
+  }
+  return out
+}
+
+const MAX_SEEN_STEERS = 200
+
+/**
+ * Deliver Basalt steer messages into an OpenCode session via `ctx.session.synthetic`
+ * (`delivery: "steer", resume: false`), deduplicating against `seenSteers`.
+ */
+export async function deliverSteersToSession(params: {
+  sessionID: string
+  steers: readonly string[]
+  description?: string
+  sendSynthetic?: SendSyntheticFn
+  seenSteers?: Set<string>
+}): Promise<number> {
+  const { sessionID, steers, description, sendSynthetic, seenSteers } = params
+  if (!sessionID || !sendSynthetic || steers.length === 0) return 0
+
+  let delivered = 0
+  for (const raw of steers) {
+    const text = raw.trim()
+    if (!text) continue
+    if (seenSteers?.has(text)) continue
+    try {
+      await sendSynthetic({
+        sessionID,
+        text,
+        description: description ?? "Basalt steer",
+        delivery: "steer",
+        resume: false,
+      })
+      if (seenSteers) {
+        seenSteers.add(text)
+        while (seenSteers.size > MAX_SEEN_STEERS) {
+          const oldest = seenSteers.values().next().value
+          if (oldest === undefined) break
+          seenSteers.delete(oldest)
+        }
+      }
+      delivered++
+    } catch {
+      // Non-fatal: session may have stopped or synthetic API unavailable.
+    }
+  }
+  return delivered
+}
+
+/** Drain Basalt's steer queue via `get_steer_queue` and forward any steers to OpenCode. */
+export async function drainAndDeliverSteerQueue(params: {
+  mcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool">
+  sessionID: string
+  sendSynthetic?: SendSyntheticFn
+  seenSteers?: Set<string>
+}): Promise<number> {
+  const { mcpClient, sessionID, sendSynthetic, seenSteers } = params
+  if (!sessionID || !sendSynthetic) return 0
+  try {
+    const res = await mcpClient.callTool("get_steer_queue", {})
+    const steers = extractSteersFromContent(res.content)
+    return await deliverSteersToSession({
+      sessionID,
+      steers,
+      description: "Basalt steer queue",
+      sendSynthetic,
+      seenSteers,
+    })
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Wrap an MCP client for background plugin calls so piggybacked `steers` returned by
+ * Basalt's MCP layer are captured and forwarded to the active session instead of dropped.
+ */
+export function createSteerCapturingMcpClient(
+  base: Pick<ReturnType<typeof createMcpClient>, "callTool">,
+  onSteers: (steers: string[]) => void,
+): Pick<ReturnType<typeof createMcpClient>, "callTool"> {
+  return {
+    callTool: async (name: string, args: unknown) => {
+      const res = await base.callTool(name, args)
+      if (name !== "get_steer_queue" && name !== "basalt_get_steer_queue") {
+        const steers = extractSteersFromContent(res.content)
+        if (steers.length > 0) {
+          onSteers(steers)
+        }
+      }
+      return res
+    },
   }
 }
 
@@ -690,6 +908,17 @@ export function defaultImmuneStatePath(): string {
 export function writeImmuneStateSnapshot(
   snapshot: ImmuneStateSnapshot,
   targetPath: string = defaultImmuneStatePath(),
+): void {
+  writeJsonSnapshot(targetPath, snapshot)
+}
+
+export function defaultSessionStatePath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "session-state.json")
+}
+
+export function writeSessionStateSnapshot(
+  snapshot: SessionStateSnapshot,
+  targetPath: string = defaultSessionStatePath(),
 ): void {
   writeJsonSnapshot(targetPath, snapshot)
 }
@@ -1112,9 +1341,11 @@ export async function runImmunePeerPass(params: {
   activity: SessionMemoryActivity
   options: Pick<ResolvedOptions, "immunePeer" | "immuneModel" | "immuneAction">
   generateText?: GenerateTextFn
+  sessionID?: string
+  sendSynthetic?: SendSyntheticFn
   statePath?: string
 }): Promise<{ findings: ImmuneFindingView[]; snapshot: ImmuneStateSnapshot }> {
-  const { mcpClient, activity, options, generateText, statePath } = params
+  const { mcpClient, activity, options, generateText, sessionID, sendSynthetic, statePath } = params
   if (!options.immunePeer) {
     return {
       findings: [],
@@ -1253,16 +1484,26 @@ export async function runImmunePeerPass(params: {
 
   const highFindings = combined.filter((f) => f.severity === "high")
   if (options.immuneAction === "steer" && highFindings.length > 0) {
+    const steerLines = highFindings
+      .slice(0, 3)
+      .map(
+        (f) =>
+          `- [${f.filePath}${f.symbol ? `::${f.symbol}` : ""}] ${f.summary}` +
+          (f.counterexample ? ` (counterexample: ${f.counterexample})` : ""),
+      )
+    const steerMessage = `[Basalt Immune] High-severity finding(s) detected:\n${steerLines.join("\n")}`
+    if (sessionID && sendSynthetic) {
+      await deliverSteersToSession({
+        sessionID,
+        steers: [steerMessage],
+        description: "Basalt Immune peer",
+        sendSynthetic,
+        seenSteers: activity.deliveredSteers,
+      })
+    }
     try {
-      const steerLines = highFindings
-        .slice(0, 3)
-        .map(
-          (f) =>
-            `- [${f.filePath}${f.symbol ? `::${f.symbol}` : ""}] ${f.summary}` +
-            (f.counterexample ? ` (counterexample: ${f.counterexample})` : ""),
-        )
       await mcpClient.callTool("basalt_steer_peer", {
-        message: `[Basalt Immune] High-severity finding(s) detected:\n${steerLines.join("\n")}`,
+        message: steerMessage,
       })
     } catch {
       // Non-fatal: steer tool may not be available in all sessions.
@@ -1292,6 +1533,370 @@ export async function runImmunePeerPass(params: {
   })
   writeImmuneStateSnapshot(snapshot, statePath)
   return { findings: combined, snapshot }
+}
+
+/** Parse JSON or text output from Basalt `check` / `verify` into a compact verify status. */
+export function parseCheckResult(
+  tool: string,
+  content: string,
+  isError?: boolean,
+): SessionVerifyState {
+  const trimmed = (content || "").trim()
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        passed?: unknown
+        status?: unknown
+        error_count?: unknown
+        errorCount?: unknown
+        diagnostics?: unknown
+        errors?: unknown
+        error?: unknown
+        summary?: unknown
+        message?: unknown
+      }
+      if (parsed && typeof parsed === "object") {
+        const diagCount = Array.isArray(parsed.diagnostics)
+          ? parsed.diagnostics.length
+          : Array.isArray(parsed.errors)
+            ? parsed.errors.length
+            : 0
+        const explicitCount =
+          typeof parsed.error_count === "number"
+            ? parsed.error_count
+            : typeof parsed.errorCount === "number"
+              ? parsed.errorCount
+              : undefined
+        const statusLower = typeof parsed.status === "string" ? parsed.status.toLowerCase() : ""
+        const failed =
+          Boolean(isError) ||
+          parsed.passed === false ||
+          statusLower === "error" ||
+          statusLower === "failed" ||
+          statusLower === "fail" ||
+          (explicitCount !== undefined && explicitCount > 0) ||
+          diagCount > 0
+        const errorCount = explicitCount ?? (diagCount > 0 ? diagCount : failed ? 1 : 0)
+        const rawSummary =
+          (typeof parsed.error === "string" && parsed.error) ||
+          (typeof parsed.summary === "string" && parsed.summary) ||
+          (typeof parsed.message === "string" && parsed.message) ||
+          (Array.isArray(parsed.diagnostics) && parsed.diagnostics[0]
+            ? typeof parsed.diagnostics[0] === "string"
+              ? parsed.diagnostics[0]
+              : JSON.stringify(parsed.diagnostics[0])
+            : "") ||
+          (Array.isArray(parsed.errors) && parsed.errors[0]
+            ? typeof parsed.errors[0] === "string"
+              ? parsed.errors[0]
+              : JSON.stringify(parsed.errors[0])
+            : "")
+        const summary = rawSummary
+          ? String(rawSummary).replace(/\s+/g, " ").trim().slice(0, 120)
+          : undefined
+        return {
+          status: failed ? "failed" : "passed",
+          tool,
+          errorCount,
+          ...(summary ? { summary } : {}),
+        }
+      }
+    } catch {
+      // Plain text fallback below.
+    }
+  }
+
+  const failed = Boolean(isError) || /\b(error|failed)\b/i.test(trimmed)
+  const summary = trimmed ? trimmed.replace(/\s+/g, " ").trim().slice(0, 120) : undefined
+  return {
+    status: failed ? "failed" : "passed",
+    tool,
+    errorCount: failed ? 1 : 0,
+    ...(summary ? { summary } : {}),
+  }
+}
+
+const INACTIVE_SESSION_STATUSES = new Set([
+  "stopped",
+  "completed",
+  "failed",
+  "cancelled",
+  "canceled",
+])
+
+function buildEmptySessionSnapshot(verify: SessionVerifyState): SessionStateSnapshot {
+  return {
+    updatedAt: Date.now(),
+    staged: { count: 0, additions: 0, deletions: 0, conflicts: 0, files: [] },
+    verify,
+    checkpoints: { count: 0 },
+    peers: { active: [], conflicts: 0 },
+  }
+}
+
+/**
+ * Refresh `session-state.json` for the OpenCode TUI sidebar:
+ *   - Optionally runs zero-token `check` on idle when `autoCheckOnIdle` is true.
+ *   - Queries `session_diff`, `basalt_checkpoint_list`, `list_sessions`, and (if peers
+ *     are active) `peer_conflict_radar`.
+ *   - Emits toasts when off-turn `check` transitions or peer file conflicts appear.
+ */
+export async function refreshSessionDashboard(params: {
+  mcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool">
+  activity: SessionMemoryActivity
+  options: Pick<ResolvedOptions, "sessionDashboard" | "autoCheckOnIdle" | "autoCheckAction">
+  runCheck?: boolean
+  sessionID?: string
+  sendSynthetic?: SendSyntheticFn
+  statePath?: string
+}): Promise<SessionStateSnapshot> {
+  const { mcpClient, activity, options, runCheck, sessionID, sendSynthetic, statePath } = params
+  if (!options.sessionDashboard) {
+    return buildEmptySessionSnapshot(activity.lastVerify)
+  }
+
+  let toast: MemoryToast | undefined
+
+  if (runCheck && options.autoCheckOnIdle && activity.editedPaths.size > 0) {
+    const checkFingerprint =
+      JSON.stringify([...activity.editedPaths].sort()) + ":" + activity.failFixPairs.length
+    if (checkFingerprint !== activity.lastCheckFingerprint) {
+      const prevStatus = activity.lastVerify.status
+      const steerIdleCheckFailure = async (parsed: SessionVerifyState) => {
+        if (options.autoCheckAction === "steer" && sessionID && sendSynthetic) {
+          const msg = `[Basalt Check] Idle check failed (${parsed.errorCount || 1} error(s)): ${parsed.summary ?? "check failed"}`
+          await deliverSteersToSession({
+            sessionID,
+            steers: [msg],
+            description: "Basalt idle check",
+            sendSynthetic,
+            seenSteers: activity.deliveredSteers,
+          })
+        }
+      }
+      try {
+        const res = await mcpClient.callTool("check", {})
+        const parsed = parseCheckResult(
+          "check",
+          res.content,
+          (res as { isError?: boolean }).isError,
+        )
+        activity.lastVerify = parsed
+        activity.lastCheckFingerprint = checkFingerprint
+        if (parsed.status === "failed") {
+          toast = {
+            title: "Basalt Check",
+            message:
+              parsed.summary ??
+              `${parsed.errorCount || 1} check error${parsed.errorCount === 1 ? "" : "s"} detected`,
+            variant: "warning",
+          }
+          await steerIdleCheckFailure(parsed)
+        } else if (prevStatus === "failed") {
+          toast = {
+            title: "Basalt Check",
+            message: "Check passed cleanly",
+            variant: "success",
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (
+          msg &&
+          !msg.includes("Basalt MCP HTTP") &&
+          !/not found|unknown tool/i.test(msg)
+        ) {
+          const parsed = parseCheckResult("check", msg, true)
+          activity.lastVerify = parsed
+          activity.lastCheckFingerprint = checkFingerprint
+          toast = {
+            title: "Basalt Check",
+            message: parsed.summary ?? "Check failed",
+            variant: "warning",
+          }
+          await steerIdleCheckFailure(parsed)
+        }
+      }
+    }
+  }
+
+  const [diffRes, ckptRes, sessionsRes] = await Promise.allSettled([
+    mcpClient.callTool("session_diff", {}),
+    mcpClient.callTool("basalt_checkpoint_list", {}),
+    mcpClient.callTool("list_sessions", {}),
+  ])
+
+  let staged: SessionStateSnapshot["staged"] = {
+    count: 0,
+    additions: 0,
+    deletions: 0,
+    conflicts: 0,
+    files: [],
+  }
+  if (diffRes.status === "fulfilled") {
+    const parsed = parseToolJson<{
+      changed_files?: Array<{
+        path?: unknown
+        kind?: unknown
+        additions?: unknown
+        deletions?: unknown
+        conflict?: unknown
+      }>
+      additions?: unknown
+      deletions?: unknown
+      conflicts?: unknown
+    }>(diffRes.value)
+    if (parsed && Array.isArray(parsed.changed_files)) {
+      const files: SessionStagedFile[] = parsed.changed_files
+        .filter((f) => typeof f?.path === "string" && f.path.trim().length > 0)
+        .map((f) => {
+          const kindRaw = typeof f.kind === "string" ? f.kind.toLowerCase() : "modified"
+          const kind: SessionStagedFile["kind"] =
+            kindRaw === "created" ? "created" : kindRaw === "deleted" ? "deleted" : "modified"
+          return {
+            path: normalizePathSlashes(String(f.path)),
+            kind,
+            additions: typeof f.additions === "number" ? f.additions : 0,
+            deletions: typeof f.deletions === "number" ? f.deletions : 0,
+            conflict: Boolean(f.conflict),
+          }
+        })
+      const conflictCount = Array.isArray(parsed.conflicts)
+        ? parsed.conflicts.length
+        : files.filter((f) => f.conflict).length
+      staged = {
+        count: files.length,
+        additions:
+          typeof parsed.additions === "number"
+            ? parsed.additions
+            : files.reduce((sum, f) => sum + f.additions, 0),
+        deletions:
+          typeof parsed.deletions === "number"
+            ? parsed.deletions
+            : files.reduce((sum, f) => sum + f.deletions, 0),
+        conflicts: conflictCount,
+        files: files.slice(0, 12),
+      }
+    }
+  }
+
+  let checkpoints: SessionStateSnapshot["checkpoints"] = { count: 0 }
+  if (ckptRes.status === "fulfilled") {
+    const raw = parseToolJson<
+      | Array<{ label?: unknown; id?: unknown }>
+      | { checkpoints?: Array<{ label?: unknown; id?: unknown }> }
+    >(ckptRes.value)
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && Array.isArray(raw.checkpoints)
+        ? raw.checkpoints
+        : []
+    const last = list.length > 0 ? list[list.length - 1] : undefined
+    const latestLabel =
+      typeof last?.label === "string" && last.label.trim() ? last.label.trim() : undefined
+    checkpoints = {
+      count: list.length,
+      ...(latestLabel ? { latestLabel } : {}),
+    }
+  }
+
+  const activePeers: SessionPeerView[] = []
+  if (sessionsRes.status === "fulfilled") {
+    const raw = parseToolJson<
+      | Array<{
+          session_id?: unknown
+          id?: unknown
+          name?: unknown
+          agent_name?: unknown
+          role?: unknown
+          status?: unknown
+        }>
+      | {
+          sessions?: Array<{
+            session_id?: unknown
+            id?: unknown
+            name?: unknown
+            agent_name?: unknown
+            role?: unknown
+            status?: unknown
+          }>
+        }
+    >(sessionsRes.value)
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && Array.isArray(raw.sessions)
+        ? raw.sessions
+        : []
+    for (const s of list) {
+      const status = typeof s?.status === "string" ? s.status.trim() : "running"
+      if (INACTIVE_SESSION_STATUSES.has(status.toLowerCase())) continue
+      const nameRaw =
+        (typeof s?.name === "string" && s.name) ||
+        (typeof s?.agent_name === "string" && s.agent_name) ||
+        (typeof s?.role === "string" && s.role) ||
+        ""
+      const lowerName = nameRaw.toLowerCase()
+      if (lowerName.includes("memory") || lowerName.includes("immune")) continue
+      if (lowerName.includes("(attached)")) continue
+      const id =
+        s?.session_id !== undefined
+          ? String(s.session_id)
+          : s?.id !== undefined
+            ? String(s.id)
+            : ""
+      if (!id && !nameRaw) continue
+      activePeers.push({
+        sessionId: id || nameRaw,
+        name: nameRaw || `peer-${id}`,
+        status,
+      })
+    }
+  }
+
+  let peerConflicts = 0
+  if (activePeers.length > 0) {
+    try {
+      const radarRes = await mcpClient.callTool("peer_conflict_radar", {})
+      const radar = parseToolJson<{
+        conflicts?: unknown[]
+        overlaps?: unknown[]
+        conflict_count?: unknown
+      }>(radarRes)
+      peerConflicts =
+        typeof radar?.conflict_count === "number"
+          ? radar.conflict_count
+          : Array.isArray(radar?.conflicts)
+            ? radar.conflicts.length
+            : Array.isArray(radar?.overlaps)
+              ? radar.overlaps.length
+              : 0
+    } catch {
+      peerConflicts = 0
+    }
+  }
+
+  if (peerConflicts > activity.lastKnownPeerConflicts && !toast) {
+    toast = {
+      title: "Basalt Peers",
+      message: `${peerConflicts} file conflict${peerConflicts === 1 ? "" : "s"} detected across active peers`,
+      variant: "warning",
+    }
+  }
+  activity.lastKnownPeerConflicts = peerConflicts
+
+  const snapshot: SessionStateSnapshot = {
+    updatedAt: Date.now(),
+    staged,
+    verify: activity.lastVerify,
+    checkpoints,
+    peers: {
+      active: activePeers.slice(0, 6),
+      conflicts: peerConflicts,
+    },
+    ...(toast ? { toast } : {}),
+  }
+  writeSessionStateSnapshot(snapshot, statePath)
+  return snapshot
 }
 
 function measureMessagesChars(messages: AnyMessage[]): number {
@@ -1421,6 +2026,7 @@ const plugin: Plugin.Plugin = {
     const memorySessions = new Map<string, SessionMemoryActivity>()
     const basaltToolNames = new Set<string>()
     let contextHookCalls = 0
+    let activeSessionID: string | undefined
 
     const getActivity = (sessionID: string): SessionMemoryActivity => {
       let act = memorySessions.get(sessionID)
@@ -1431,22 +2037,46 @@ const plugin: Plugin.Plugin = {
       return act
     }
 
+    const sendSynthetic: SendSyntheticFn | undefined = ctx.session?.synthetic
+      ? (input) => ctx.session.synthetic(input)
+      : undefined
+
     // ---- 0. Connect to BASALT_MCP_URL & proxy tools natively ---------------
     let mcpConnected = false
     let mcpTools: McpToolDef[] = []
     let mcpClient: ReturnType<typeof createMcpClient> | undefined
+    let bgMcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool"> | undefined
 
     if (options.mcpUrl) {
       try {
         mcpClient = createMcpClient(options.mcpUrl)
+        bgMcpClient = createSteerCapturingMcpClient(mcpClient, (steers) => {
+          if (options.autoSteerDelivery && activeSessionID && sendSynthetic) {
+            const act = getActivity(activeSessionID)
+            void deliverSteersToSession({
+              sessionID: activeSessionID,
+              steers,
+              sendSynthetic,
+              seenSteers: act.deliveredSteers,
+            })
+          }
+        })
         mcpTools = await mcpClient.initializeAndListTools()
         mcpConnected = true
         if (options.autoMemory) {
-          const initial = await fetchMemoryRecords(mcpClient)
+          const initial = await fetchMemoryRecords(bgMcpClient)
           writeMemoryStateSnapshot(buildMemorySnapshot(initial))
         }
         if (options.immunePeer) {
           writeImmuneStateSnapshot(buildImmuneSnapshot([], { enabled: true, status: "idle" }))
+        }
+        if (options.sessionDashboard) {
+          await refreshSessionDashboard({
+            mcpClient: bgMcpClient,
+            activity: createSessionMemoryActivity(),
+            options,
+            runCheck: false,
+          })
         }
       } catch (err) {
         console.error("[basalt] failed to initialize MCP tool proxy:", err)
@@ -1507,6 +2137,7 @@ const plugin: Plugin.Plugin = {
     // ---- 1. Tail-window observation masking + tool-surface scoping --------
     await ctx.session.hook("context", (event) => {
       contextHookCalls++
+      activeSessionID = event.sessionID
       for (const name of effectiveHideTools) {
         delete event.tools[name]
       }
@@ -1544,11 +2175,11 @@ const plugin: Plugin.Plugin = {
         event.result = {
           summary: digest(event.messages as unknown as AnyMessage[]),
         }
-        if (mcpClient && mcpConnected && (options.autoMemory || options.immunePeer)) {
+        if (bgMcpClient && mcpConnected && (options.autoMemory || options.immunePeer)) {
           const act = getActivity(event.sessionID)
           if (options.autoMemory && (act.editedPaths.size > 0 || act.failFixPairs.length > 0)) {
             void runAutoMemoryPass({
-              mcpClient,
+              mcpClient: bgMcpClient,
               activity: act,
               options,
               generateText: ctx.experimental?.generate?.text,
@@ -1557,21 +2188,61 @@ const plugin: Plugin.Plugin = {
           }
           if (options.immunePeer && act.editedPaths.size > 0) {
             void runImmunePeerPass({
-              mcpClient,
+              mcpClient: bgMcpClient,
               activity: act,
               options,
               generateText: ctx.experimental?.generate?.text,
+              sessionID: event.sessionID,
+              sendSynthetic,
             })
           }
         }
       })
     }
 
-    // ---- 3. Auto-memory & Immune Peer off-turn maintenance ----------------
-    if ((options.autoMemory || options.immunePeer) && mcpClient && mcpConnected) {
-      await ctx.tool.hook("execute.after", (event) => {
+    // ---- 3. Auto-memory, Immune Peer & Session Dashboard off-turn hooks ---
+    const SESSION_REFRESH_TOOLS = new Set([
+      "verify",
+      "check",
+      "basalt_checkpoint",
+      "checkpoint",
+      "basalt_checkpoint_create",
+      "basalt_checkpoint_restore",
+      "spawn_peer",
+      "basalt_spawn_peer",
+      "await_peer",
+      "basalt_await_peer",
+      "merge_peer_work",
+      "basalt_merge_peer_work",
+      "cancel_peer",
+      "basalt_cancel_peer",
+    ])
+    if (options.autoSteerDelivery && bgMcpClient && mcpConnected) {
+      await ctx.session.hook("prompt", async (event) => {
+        activeSessionID = event.sessionID
         const act = getActivity(event.sessionID)
-        for (const p of extractEditedPathsFromToolCall(event.tool, event.input)) {
+        await drainAndDeliverSteerQueue({
+          mcpClient: bgMcpClient!,
+          sessionID: event.sessionID,
+          sendSynthetic,
+          seenSteers: act.deliveredSteers,
+        })
+      })
+    }
+
+    if (
+      (options.autoMemory ||
+        options.immunePeer ||
+        options.sessionDashboard ||
+        options.autoSteerDelivery) &&
+      bgMcpClient &&
+      mcpConnected
+    ) {
+      await ctx.tool.hook("execute.after", (event) => {
+        activeSessionID = event.sessionID
+        const act = getActivity(event.sessionID)
+        const edited = extractEditedPathsFromToolCall(event.tool, event.input)
+        for (const p of edited) {
           act.editedPaths.add(p)
           act.agentWroteSummary = false
         }
@@ -1582,6 +2253,25 @@ const plugin: Plugin.Plugin = {
         if (event.tool === "memory_write" || event.tool === "basalt_memory_write") {
           const inp = event.input as { kind?: unknown } | undefined
           if (inp?.kind === "run_summary") act.agentWroteSummary = true
+        }
+
+        if (event.tool === "verify" || event.tool === "check") {
+          if (event.status === "error") {
+            act.lastVerify = {
+              status: "failed",
+              tool: event.tool,
+              errorCount: 1,
+              summary: event.error.message.slice(0, 120),
+            }
+          } else {
+            const rawText =
+              typeof event.result?.content === "string"
+                ? event.result.content
+                : event.result !== undefined
+                  ? JSON.stringify(event.result)
+                  : ""
+            act.lastVerify = parseCheckResult(event.tool, rawText, false)
+          }
         }
 
         const isCheckTool =
@@ -1615,9 +2305,28 @@ const plugin: Plugin.Plugin = {
             }
           }
         }
+
+        if (
+          options.sessionDashboard &&
+          !act.sessionInFlight &&
+          (edited.length > 0 || SESSION_REFRESH_TOOLS.has(event.tool))
+        ) {
+          act.sessionInFlight = true
+          void refreshSessionDashboard({
+            mcpClient: bgMcpClient!,
+            activity: act,
+            options,
+            runCheck: false,
+            sessionID: event.sessionID,
+            sendSynthetic,
+          }).finally(() => {
+            act.sessionInFlight = false
+          })
+        }
       })
 
       await ctx.session.hook("experimental.idle", async (event) => {
+        activeSessionID = event.sessionID
         const act = getActivity(event.sessionID)
 
         if (options.autoMemory && !act.inFlight) {
@@ -1630,7 +2339,7 @@ const plugin: Plugin.Plugin = {
             act.inFlight = true
             try {
               await runAutoMemoryPass({
-                mcpClient: mcpClient!,
+                mcpClient: bgMcpClient!,
                 activity: act,
                 options,
                 generateText: ctx.experimental?.generate?.text,
@@ -1652,16 +2361,43 @@ const plugin: Plugin.Plugin = {
             act.immuneInFlight = true
             try {
               await runImmunePeerPass({
-                mcpClient: mcpClient!,
+                mcpClient: bgMcpClient!,
                 activity: act,
                 options,
                 generateText: ctx.experimental?.generate?.text,
+                sessionID: event.sessionID,
+                sendSynthetic,
               })
               act.lastImmuneFingerprint = immuneFingerprint
             } finally {
               act.immuneInFlight = false
             }
           }
+        }
+
+        if (options.sessionDashboard && !act.sessionInFlight) {
+          act.sessionInFlight = true
+          try {
+            await refreshSessionDashboard({
+              mcpClient: bgMcpClient!,
+              activity: act,
+              options,
+              runCheck: true,
+              sessionID: event.sessionID,
+              sendSynthetic,
+            })
+          } finally {
+            act.sessionInFlight = false
+          }
+        }
+
+        if (options.autoSteerDelivery) {
+          await drainAndDeliverSteerQueue({
+            mcpClient: bgMcpClient!,
+            sessionID: event.sessionID,
+            sendSynthetic,
+            seenSteers: act.deliveredSteers,
+          })
         }
       })
     }

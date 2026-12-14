@@ -8,6 +8,8 @@ Basalt integration for OpenCode (**`basalt open --agent opencode .`** and manage
 4. **Deterministic compaction** (`compaction` hook): supplies `event.result.summary` with a zero-LLM-call digest (goal echo, tool-usage ledger, files touched, last assistant state).
 5. **Automatic workspace memory + TUI sidebar/toasts** (`execute.after`, `experimental.idle`, `tui.tsx`): tracks edited files and fail→fix pairs off-turn, refreshes affected/stale records (`memory_write`), extracts high-signal `gotcha`/`decision`/`convention` candidates with `memory_search` dedup, stages deterministic `run_summary`, consolidates (`memory_consolidate`), and renders a live `sidebar.content` memory list + toast notifications in OpenCode's TUI.
 6. **Opt-in Tier 2 Immune Peer (`immunePeer: true` / `BASALT_IMMUNE_PEER=1`)**: runs off-turn adversarial review via `ctx.experimental.generate.text` over `session_diff`, workspace invariants, and deterministic `get_verifier_report` findings, optionally steers (`immuneAction: "steer"`), and updates an independent `Basalt Immune` TUI sidebar section + toast (`immune-state.json`).
+7. **Live Basalt Session dashboard + optional idle `check` (`sessionDashboard`, `autoCheckOnIdle`, `autoCheckAction`)**: surfaces staged files (`session_diff`), latest `verify`/`check` status, checkpoint count (`basalt_checkpoint_list`), active peer fleet (`list_sessions`), and `peer_conflict_radar` warnings in a `Basalt Session` TUI sidebar section (`session-state.json`).
+8. **Automatic steer-queue delivery (`autoSteerDelivery`)**: drains `get_steer_queue` on `prompt` / `experimental.idle` and captures piggybacked `steers` from background MCP calls, forwarding them into the active OpenCode session via `ctx.session.synthetic` (`delivery: "steer", resume: false`).
 
 ## Options
 
@@ -31,6 +33,10 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | `immunePeer` | `false` | Opt-in off-turn Tier 2 adversarial Immune Peer (also via `BASALT_IMMUNE_PEER=1`). |
 | `immuneModel` | `undefined` | Optional `"providerID/modelID"` or `{ providerID, id }` override for off-turn immune calls (also via `BASALT_IMMUNE_MODEL`). When unset, uses the active session model. |
 | `immuneAction` | `"warn"` | `"warn"` updates TUI sidebar + toast; `"steer"` also notifies the agent via `basalt_steer_peer` on high-severity findings. |
+| `sessionDashboard` | `true` | Surface live staged diff, verify/check status, checkpoints, and active peer fleet in TUI `Basalt Session` (`session-state.json`). |
+| `autoCheckOnIdle` | `false` | Opt-in zero-token `check` on `experimental.idle` after edits settle (also via `BASALT_AUTO_CHECK=1`). |
+| `autoCheckAction` | `"warn"` | `"warn"` updates TUI sidebar + toast; `"steer"` also notifies the agent via `ctx.session.synthetic` on idle check failure (also via `BASALT_AUTO_CHECK_ACTION`). |
+| `autoSteerDelivery` | `true` | Automatically deliver Basalt steers (and `get_steer_queue` / piggybacked steers) into OpenCode via `ctx.session.synthetic` without manual polling. |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
 
 ## Distribution

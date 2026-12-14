@@ -6,15 +6,21 @@ import plugin, {
   applyTailMasking,
   createMcpClient,
   createSessionMemoryActivity,
+  createSteerCapturingMcpClient,
   DEFAULTS,
   DEFAULT_DIRECT_TOOLS,
   DEFAULT_HIDE_TOOLS,
   DEFAULT_PINNED_TOOLS,
+  deliverSteersToSession,
   digest,
+  drainAndDeliverSteerQueue,
   extractEditedPathsFromToolCall,
+  extractSteersFromContent,
   findAffectedRecords,
   loadOptions,
+  parseCheckResult,
   parseModelRef,
+  refreshSessionDashboard,
   resolveImmuneModel,
   resolveMemoryModel,
   runAutoMemoryPass,
@@ -134,6 +140,40 @@ describe("loadOptions", () => {
     expect(explicit.immunePeer).toBe(false)
     expect(explicit.immuneModel).toEqual({ providerID: "openai", id: "gpt-5" })
     expect(explicit.immuneAction).toBe("steer")
+  })
+
+  test("resolves sessionDashboard default on and autoCheckOnIdle via BASALT_AUTO_CHECK env", () => {
+    const def = loadOptions({}, {}, "/nonexistent")
+    expect(def.sessionDashboard).toBe(true)
+    expect(def.autoCheckOnIdle).toBe(false)
+
+    const fromEnv = loadOptions({}, { BASALT_AUTO_CHECK: "1" }, "/nonexistent")
+    expect(fromEnv.autoCheckOnIdle).toBe(true)
+
+    const override = loadOptions(
+      { sessionDashboard: false, autoCheckOnIdle: false },
+      { BASALT_AUTO_CHECK: "true" },
+      "/nonexistent",
+    )
+    expect(override.sessionDashboard).toBe(false)
+    expect(override.autoCheckOnIdle).toBe(false)
+  })
+
+  test("resolves autoCheckAction and autoSteerDelivery defaults and BASALT_AUTO_CHECK_ACTION env", () => {
+    const def = loadOptions({}, {}, "/nonexistent")
+    expect(def.autoCheckAction).toBe("warn")
+    expect(def.autoSteerDelivery).toBe(true)
+
+    const fromEnv = loadOptions({}, { BASALT_AUTO_CHECK_ACTION: "steer" }, "/nonexistent")
+    expect(fromEnv.autoCheckAction).toBe("steer")
+
+    const override = loadOptions(
+      { autoCheckAction: "warn", autoSteerDelivery: false },
+      { BASALT_AUTO_CHECK_ACTION: "steer" },
+      "/nonexistent",
+    )
+    expect(override.autoCheckAction).toBe("warn")
+    expect(override.autoSteerDelivery).toBe(false)
   })
 })
 
@@ -810,7 +850,228 @@ describe("auto-memory & TUI", () => {
     }
   })
 
-  test("tui setup loads memory-state.json & immune-state.json, renders both in sidebar, and emits independent toasts", async () => {
+  test("parseCheckResult and refreshSessionDashboard track staged files, checkpoints, peers, and off-turn check", async () => {
+    expect(parseCheckResult("check", JSON.stringify({ passed: true }))).toEqual({
+      status: "passed",
+      tool: "check",
+      errorCount: 0,
+    })
+    expect(
+      parseCheckResult(
+        "check",
+        JSON.stringify({
+          passed: false,
+          diagnostics: [{ file: "src/app.ts", message: "TS2322 type error" }],
+        }),
+      ),
+    ).toEqual({
+      status: "failed",
+      tool: "check",
+      errorCount: 1,
+      summary: '{"file":"src/app.ts","message":"TS2322 type error"}',
+    })
+    expect(parseCheckResult("verify", "Error: missing semicolon", true)).toEqual({
+      status: "failed",
+      tool: "verify",
+      errorCount: 1,
+      summary: "Error: missing semicolon",
+    })
+
+    const dir = mkdtempSync(join(tmpdir(), "basalt-session-dash-"))
+    try {
+      const statePath = join(dir, "session-state.json")
+      let checkPassed = false
+      const activity = createSessionMemoryActivity()
+      activity.editedPaths.add("src/app.ts")
+
+      const mockMcp = {
+        callTool: async (name: string) => {
+          if (name === "check") {
+            return {
+              content: JSON.stringify(
+                checkPassed
+                  ? { passed: true }
+                  : { passed: false, error_count: 2, error: "2 TypeScript errors" },
+              ),
+              isError: !checkPassed,
+            }
+          }
+          if (name === "session_diff") {
+            return {
+              content: JSON.stringify({
+                changed_files: [
+                  { path: "src/app.ts", kind: "modified", additions: 10, deletions: 2, conflict: false },
+                ],
+                additions: 10,
+                deletions: 2,
+                conflicts: [],
+              }),
+            }
+          }
+          if (name === "basalt_checkpoint_list") {
+            return {
+              content: JSON.stringify({
+                checkpoints: [{ id: 1, label: "start" }, { id: 2, label: "pre-edit" }],
+              }),
+            }
+          }
+          if (name === "list_sessions") {
+            return {
+              content: JSON.stringify([
+                { session_id: 1, name: "opencode (attached)", status: "running" },
+                { session_id: 2, name: "memory-peer", status: "running" },
+                { session_id: 3, name: "reviewer-peer", status: "running" },
+                { session_id: 4, name: "old-peer", status: "completed" },
+              ]),
+            }
+          }
+          if (name === "peer_conflict_radar") {
+            return { content: JSON.stringify({ conflicts: [{ path: "src/app.ts" }] }) }
+          }
+          return { content: "{}" }
+        },
+      }
+
+      // 1. Off-turn check fails -> warning toast + staged + 2 checkpoints + 1 active peer + 1 conflict + steer delivery when autoCheckAction=steer
+      const sentSteers: Array<{ sessionID: string; text: string; delivery?: string; resume?: boolean }> = []
+      const snap1 = await refreshSessionDashboard({
+        mcpClient: mockMcp,
+        activity,
+        options: { sessionDashboard: true, autoCheckOnIdle: true, autoCheckAction: "steer" },
+        runCheck: true,
+        sessionID: "ses-1",
+        sendSynthetic: async (input) => {
+          sentSteers.push(input)
+          return {}
+        },
+        statePath,
+      })
+      expect(snap1.staged.count).toBe(1)
+      expect(snap1.staged.additions).toBe(10)
+      expect(snap1.staged.deletions).toBe(2)
+      expect(snap1.verify.status).toBe("failed")
+      expect(snap1.verify.errorCount).toBe(2)
+      expect(snap1.checkpoints).toEqual({ count: 2, latestLabel: "pre-edit" })
+      expect(snap1.peers.active).toEqual([
+        { sessionId: "3", name: "reviewer-peer", status: "running" },
+      ])
+      expect(snap1.peers.conflicts).toBe(1)
+      expect(snap1.toast?.title).toBe("Basalt Check")
+      expect(snap1.toast?.variant).toBe("warning")
+      expect(sentSteers.length).toBe(1)
+      expect(sentSteers[0].sessionID).toBe("ses-1")
+      expect(sentSteers[0].delivery).toBe("steer")
+      expect(sentSteers[0].resume).toBe(false)
+      expect(sentSteers[0].text).toContain("2 TypeScript errors")
+
+      // 2. Edit advances & check passes -> success recovery toast, no extra steer
+      checkPassed = true
+      activity.editedPaths.add("src/fix.ts")
+      const snap2 = await refreshSessionDashboard({
+        mcpClient: mockMcp,
+        activity,
+        options: { sessionDashboard: true, autoCheckOnIdle: true, autoCheckAction: "steer" },
+        runCheck: true,
+        sessionID: "ses-1",
+        sendSynthetic: async (input) => {
+          sentSteers.push(input)
+          return {}
+        },
+        statePath,
+      })
+      expect(snap2.verify.status).toBe("passed")
+      expect(snap2.toast?.title).toBe("Basalt Check")
+      expect(snap2.toast?.variant).toBe("success")
+      expect(sentSteers.length).toBe(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("extractSteersFromContent, deliverSteersToSession, drainAndDeliverSteerQueue, and steer-capturing MCP client work cleanly", async () => {
+    expect(extractSteersFromContent(JSON.stringify({ steers: ["Fix null check", " "] }))).toEqual([
+      "Fix null check",
+    ])
+    expect(extractSteersFromContent("ok\n[steer] Keep auth pure\n[steer] Avoid fs")).toEqual([
+      "Keep auth pure",
+      "Avoid fs",
+    ])
+    expect(extractSteersFromContent("")).toEqual([])
+
+    const seen = new Set<string>()
+    const delivered: Array<{
+      sessionID: string
+      text: string
+      description?: string
+      delivery?: string
+      resume?: boolean
+    }> = []
+    const send = async (input: {
+      sessionID: string
+      text: string
+      description?: string
+      delivery?: "steer" | "queue"
+      resume?: boolean
+    }) => {
+      delivered.push(input)
+    }
+
+    expect(
+      await deliverSteersToSession({
+        sessionID: "ses-9",
+        steers: ["Fix null check", "Fix null check", "Avoid fs"],
+        sendSynthetic: send,
+        seenSteers: seen,
+      }),
+    ).toBe(2)
+    expect(delivered).toEqual([
+      {
+        sessionID: "ses-9",
+        text: "Fix null check",
+        description: "Basalt steer",
+        delivery: "steer",
+        resume: false,
+      },
+      {
+        sessionID: "ses-9",
+        text: "Avoid fs",
+        description: "Basalt steer",
+        delivery: "steer",
+        resume: false,
+      },
+    ])
+
+    const captured: string[] = []
+    const baseMcp = {
+      callTool: async (name: string) => {
+        if (name === "get_steer_queue") {
+          return { content: JSON.stringify({ steers: ["Queued steer 1"] }) }
+        }
+        return {
+          content: JSON.stringify({
+            status: "ok",
+            steers: ["Piggybacked steer"],
+          }),
+        }
+      },
+    }
+    const wrapped = createSteerCapturingMcpClient(baseMcp, (s) => captured.push(...s))
+    await wrapped.callTool("session_diff", {})
+    expect(captured).toEqual(["Piggybacked steer"])
+
+    const drained = await drainAndDeliverSteerQueue({
+      mcpClient: wrapped,
+      sessionID: "ses-9",
+      sendSynthetic: send,
+      seenSteers: seen,
+    })
+    expect(drained).toBe(1)
+    expect(delivered[2].text).toBe("Queued steer 1")
+    // get_steer_queue itself must not double-trigger capture callback
+    expect(captured).toEqual(["Piggybacked steer"])
+  })
+
+  test("tui setup loads memory/immune/session state JSONs, renders all sections, and emits independent toasts", async () => {
     const jsxStub = (type: unknown, props: unknown) => ({ type, props })
     mock.module("react/jsx-dev-runtime", () => ({ jsxDEV: jsxStub, Fragment: "Fragment" }))
     mock.module("react/jsx-runtime", () => ({ jsx: jsxStub, jsxs: jsxStub, Fragment: "Fragment" }))
@@ -820,6 +1081,7 @@ describe("auto-memory & TUI", () => {
     try {
       const statePath = join(dir, "memory-state.json")
       const immunePath = join(dir, "immune-state.json")
+      const sessionPath = join(dir, "session-state.json")
       writeFileSync(
         statePath,
         JSON.stringify({
@@ -845,6 +1107,22 @@ describe("auto-memory & TUI", () => {
           status: "idle",
           findings: [],
           stats: { total: 0, high: 0, medium: 0, low: 0 },
+        }),
+      )
+      writeFileSync(
+        sessionPath,
+        JSON.stringify({
+          updatedAt: 100,
+          staged: {
+            count: 1,
+            additions: 14,
+            deletions: 3,
+            conflicts: 0,
+            files: [{ path: "src/index.ts", kind: "modified", additions: 14, deletions: 3, conflict: false }],
+          },
+          verify: { status: "passed", tool: "check", errorCount: 0 },
+          checkpoints: { count: 1, latestLabel: "start" },
+          peers: { active: [{ sessionId: "3", name: "reviewer-peer", status: "running" }], conflicts: 0 },
         }),
       )
 
@@ -882,19 +1160,23 @@ describe("auto-memory & TUI", () => {
         },
       }
 
-      const cleanup = createTuiSetup(statePath, immunePath)(mockTuiCtx)
+      const cleanup = createTuiSetup(statePath, immunePath, sessionPath)(mockTuiCtx)
       expect(slots.length).toBe(1)
       expect(slots[0].append).toBe("sidebar.content")
       expect(stores["basalt-memory"].stats.total).toBe(1)
       expect(stores["basalt-immune"].enabled).toBe(true)
+      expect(stores["basalt-session"].staged.count).toBe(1)
       expect(toasts.length).toBe(0) // startup load is silent
 
       const rendered = slots[0].render?.()
       expect(rendered?.type).toBe("box")
-      expect(JSON.stringify(rendered)).toContain("Basalt Memory")
-      expect(JSON.stringify(rendered)).toContain("Basalt Immune (idle)")
+      const initialStr = JSON.stringify(rendered)
+      expect(initialStr).toContain("Basalt Session (1 staged +14/-3 | check: pass | 1 ckpt)")
+      expect(initialStr).toContain("reviewer-peer (running)")
+      expect(initialStr).toContain("Basalt Memory")
+      expect(initialStr).toContain("Basalt Immune (idle)")
 
-      // Update both snapshots with toasts and simulate idle event
+      // Update all three snapshots with toasts and simulate idle event
       writeFileSync(
         statePath,
         JSON.stringify({
@@ -927,13 +1209,27 @@ describe("auto-memory & TUI", () => {
           },
         }),
       )
+      writeFileSync(
+        sessionPath,
+        JSON.stringify({
+          updatedAt: 202,
+          staged: { count: 1, additions: 14, deletions: 3, conflicts: 0, files: [] },
+          verify: { status: "failed", tool: "check", errorCount: 1, summary: "TS2322" },
+          checkpoints: { count: 1 },
+          peers: { active: [], conflicts: 0 },
+          toast: { title: "Basalt Check", message: "TS2322", variant: "warning" },
+        }),
+      )
       listenCb?.({ details: { type: "session.idle" } })
-      expect(toasts.length).toBe(2)
+      expect(toasts.length).toBe(3)
       expect(toasts[0].title).toBe("Basalt Memory")
       expect(toasts[1].title).toBe("Basalt Immune")
       expect(toasts[1].variant).toBe("error")
+      expect(toasts[2].title).toBe("Basalt Check")
+      expect(toasts[2].variant).toBe("warning")
       expect(stores["basalt-memory"].stats.pending).toBe(1)
       expect(stores["basalt-immune"].stats.high).toBe(1)
+      expect(stores["basalt-session"].verify.status).toBe("failed")
       expect(JSON.stringify(slots[0].render?.())).toContain("Empty token bypasses verification")
 
       cleanup()
