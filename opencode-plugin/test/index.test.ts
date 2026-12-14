@@ -15,8 +15,10 @@ import plugin, {
   findAffectedRecords,
   loadOptions,
   parseModelRef,
+  resolveImmuneModel,
   resolveMemoryModel,
   runAutoMemoryPass,
+  runImmunePeerPass,
   type AnyMessage,
   type MaskState,
   type MemoryRecordView,
@@ -105,6 +107,33 @@ describe("loadOptions", () => {
       "/nonexistent",
     )
     expect(objOption.memoryModel).toEqual({ providerID: "openai", id: "gpt-4.1-mini" })
+  })
+
+  test("resolves immunePeer default off, BASALT_IMMUNE_PEER env, immuneModel, and immuneAction", () => {
+    const def = loadOptions({}, {}, "/nonexistent")
+    expect(def.immunePeer).toBe(false)
+    expect(def.immuneModel).toBeUndefined()
+    expect(def.immuneAction).toBe("warn")
+
+    const fromEnv = loadOptions(
+      {},
+      {
+        BASALT_IMMUNE_PEER: "1",
+        BASALT_IMMUNE_MODEL: "anthropic/claude-opus-4-6",
+      },
+      "/nonexistent",
+    )
+    expect(fromEnv.immunePeer).toBe(true)
+    expect(fromEnv.immuneModel).toEqual({ providerID: "anthropic", id: "claude-opus-4-6" })
+
+    const explicit = loadOptions(
+      { immunePeer: false, immuneModel: "openai/gpt-5", immuneAction: "steer" },
+      { BASALT_IMMUNE_PEER: "true", BASALT_IMMUNE_MODEL: "google/gemini-2.5-pro" },
+      "/nonexistent",
+    )
+    expect(explicit.immunePeer).toBe(false)
+    expect(explicit.immuneModel).toEqual({ providerID: "openai", id: "gpt-5" })
+    expect(explicit.immuneAction).toBe("steer")
   })
 })
 
@@ -687,7 +716,101 @@ describe("auto-memory & TUI", () => {
     }
   })
 
-  test("tui setup loads memory-state.json, registers sidebar slot, and emits toast on update", async () => {
+  test("resolveImmuneModel uses explicit override or falls back to active sessionModel", () => {
+    const session = { providerID: "anthropic", id: "claude-sonnet-5" }
+    const override = { providerID: "openai", id: "gpt-5" }
+    expect(resolveImmuneModel(override, session)).toEqual(override)
+    expect(resolveImmuneModel(undefined, session)).toEqual(session)
+    expect(resolveImmuneModel(undefined, undefined)).toBeUndefined()
+  })
+
+  test("runImmunePeerPass emits findings, writes immune-state.json, triggers steer on high when configured, and emits clean toast when []", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "basalt-immune-"))
+    try {
+      const statePath = join(dir, "immune-state.json")
+      const steerMessages: string[] = []
+      const seenModels: Array<{ providerID: string; id: string } | undefined> = []
+
+      const activity = createSessionMemoryActivity()
+      activity.editedPaths.add("src/auth.ts")
+      activity.sessionModel = { providerID: "anthropic", id: "claude-sonnet-5" }
+
+      const mockMcp = {
+        callTool: async (name: string, args: unknown) => {
+          if (name === "session_diff") {
+            return { content: "--- a/src/auth.ts\n+++ b/src/auth.ts\n+if (!token) return true" }
+          }
+          if (name === "memory_list") {
+            return {
+              content: JSON.stringify({
+                records: [
+                  { id: "m1", status: "active", body: { kind: "gotcha", cause: "empty token bypasses auth" } },
+                ],
+              }),
+            }
+          }
+          if (name === "get_verifier_report") {
+            return { content: JSON.stringify({ immune_findings: [] }) }
+          }
+          if (name === "basalt_steer_peer") {
+            steerMessages.push(String((args as { message?: unknown }).message ?? ""))
+          }
+          return { content: JSON.stringify({ status: "ok" }) }
+        },
+      }
+
+      // 1. High-severity red-team finding -> error toast + steer
+      const resFindings = await runImmunePeerPass({
+        mcpClient: mockMcp,
+        activity,
+        options: { immunePeer: true, immuneModel: undefined, immuneAction: "steer" },
+        generateText: async ({ model }) => {
+          seenModels.push(model)
+          return {
+            text: JSON.stringify([
+              {
+                severity: "high",
+                filePath: "src/auth.ts",
+                symbol: "verifyToken",
+                summary: "Empty string token returns true instead of rejecting",
+                counterexample: 'verifyToken("") === true',
+              },
+            ]),
+          }
+        },
+        statePath,
+      })
+
+      expect(seenModels).toEqual([{ providerID: "anthropic", id: "claude-sonnet-5" }])
+      expect(resFindings.findings.length).toBe(1)
+      expect(resFindings.findings[0].severity).toBe("high")
+      expect(resFindings.snapshot.status).toBe("findings")
+      expect(resFindings.snapshot.stats.high).toBe(1)
+      expect(resFindings.snapshot.toast?.title).toBe("Basalt Immune")
+      expect(resFindings.snapshot.toast?.variant).toBe("error")
+      expect(steerMessages.length).toBe(1)
+      expect(steerMessages[0]).toContain("verifyToken")
+
+      // 2. Clean pass -> success toast, no steer
+      const resClean = await runImmunePeerPass({
+        mcpClient: mockMcp,
+        activity,
+        options: { immunePeer: true, immuneModel: undefined, immuneAction: "warn" },
+        generateText: async () => ({ text: "[]" }),
+        statePath,
+      })
+
+      expect(resClean.findings).toEqual([])
+      expect(resClean.snapshot.status).toBe("clean")
+      expect(resClean.snapshot.toast?.variant).toBe("success")
+      expect(resClean.snapshot.toast?.message).toContain("Clean")
+      expect(steerMessages.length).toBe(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("tui setup loads memory-state.json & immune-state.json, renders both in sidebar, and emits independent toasts", async () => {
     const jsxStub = (type: unknown, props: unknown) => ({ type, props })
     mock.module("react/jsx-dev-runtime", () => ({ jsxDEV: jsxStub, Fragment: "Fragment" }))
     mock.module("react/jsx-runtime", () => ({ jsx: jsxStub, jsxs: jsxStub, Fragment: "Fragment" }))
@@ -696,6 +819,7 @@ describe("auto-memory & TUI", () => {
     const dir = mkdtempSync(join(tmpdir(), "basalt-tui-"))
     try {
       const statePath = join(dir, "memory-state.json")
+      const immunePath = join(dir, "immune-state.json")
       writeFileSync(
         statePath,
         JSON.stringify({
@@ -713,22 +837,33 @@ describe("auto-memory & TUI", () => {
           stats: { total: 1, stale: 0, pending: 0 },
         }),
       )
+      writeFileSync(
+        immunePath,
+        JSON.stringify({
+          updatedAt: 100,
+          enabled: true,
+          status: "idle",
+          findings: [],
+          stats: { total: 0, high: 0, medium: 0, low: 0 },
+        }),
+      )
 
-      const storeValue: any = {
-        updatedAt: 0,
-        records: [],
-        stats: { total: 0, stale: 0, pending: 0 },
-      }
+      const stores: Record<string, any> = {}
       const toasts: Array<{ title?: string; message: string; variant?: string }> = []
       const slots: Array<{ append?: string; render?: () => any }> = []
       let listenCb: ((ev: { details: { type: string } }) => void) | undefined
 
       const mockTuiCtx: any = {
         storage: {
-          memory: (_key: string) => [
-            storeValue,
-            (mutator: (draft: any) => void) => mutator(storeValue),
-          ],
+          memory: (key: string, opts?: { initial?: unknown }) => {
+            if (!(key in stores)) {
+              stores[key] = structuredClone(opts?.initial ?? {})
+            }
+            return [
+              stores[key],
+              (mutator: (draft: any) => void) => mutator(stores[key]),
+            ]
+          },
         },
         data: {
           listen: (cb: (ev: { details: { type: string } }) => void) => {
@@ -747,29 +882,59 @@ describe("auto-memory & TUI", () => {
         },
       }
 
-      const cleanup = createTuiSetup(statePath)(mockTuiCtx)
+      const cleanup = createTuiSetup(statePath, immunePath)(mockTuiCtx)
       expect(slots.length).toBe(1)
       expect(slots[0].append).toBe("sidebar.content")
-      expect(storeValue.stats.total).toBe(1)
+      expect(stores["basalt-memory"].stats.total).toBe(1)
+      expect(stores["basalt-immune"].enabled).toBe(true)
       expect(toasts.length).toBe(0) // startup load is silent
 
       const rendered = slots[0].render?.()
       expect(rendered?.type).toBe("box")
+      expect(JSON.stringify(rendered)).toContain("Basalt Memory")
+      expect(JSON.stringify(rendered)).toContain("Basalt Immune (idle)")
 
-      // Update snapshot with toast and simulate idle event
+      // Update both snapshots with toasts and simulate idle event
       writeFileSync(
         statePath,
         JSON.stringify({
           updatedAt: 200,
-          records: storeValue.records,
+          records: stores["basalt-memory"].records,
           stats: { total: 1, stale: 0, pending: 1 },
           toast: { title: "Basalt Memory", message: "1 added", variant: "success" },
         }),
       )
+      writeFileSync(
+        immunePath,
+        JSON.stringify({
+          updatedAt: 201,
+          enabled: true,
+          status: "findings",
+          findings: [
+            {
+              id: "immune-rt-1",
+              severity: "high",
+              filePath: "src/auth.ts",
+              summary: "Empty token bypasses verification",
+              source: "red_team",
+            },
+          ],
+          stats: { total: 1, high: 1, medium: 0, low: 0 },
+          toast: {
+            title: "Basalt Immune",
+            message: "1 finding (1 high): Empty token bypasses verification",
+            variant: "error",
+          },
+        }),
+      )
       listenCb?.({ details: { type: "session.idle" } })
-      expect(toasts.length).toBe(1)
-      expect(toasts[0].message).toBe("1 added")
-      expect(storeValue.stats.pending).toBe(1)
+      expect(toasts.length).toBe(2)
+      expect(toasts[0].title).toBe("Basalt Memory")
+      expect(toasts[1].title).toBe("Basalt Immune")
+      expect(toasts[1].variant).toBe("error")
+      expect(stores["basalt-memory"].stats.pending).toBe(1)
+      expect(stores["basalt-immune"].stats.high).toBe(1)
+      expect(JSON.stringify(slots[0].render?.())).toContain("Empty token bypasses verification")
 
       cleanup()
     } finally {

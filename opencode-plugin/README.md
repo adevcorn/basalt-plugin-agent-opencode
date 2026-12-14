@@ -7,6 +7,7 @@ Basalt integration for OpenCode (**`basalt open --agent opencode .`** and manage
 3. **Cache-safe bulk observation masking** (`context` hook): keeps the prompt prefix strictly append-only until `maskThresholdChars` (default `480000` chars), then performs a bulk sweep up to `tail` steps from the end.
 4. **Deterministic compaction** (`compaction` hook): supplies `event.result.summary` with a zero-LLM-call digest (goal echo, tool-usage ledger, files touched, last assistant state).
 5. **Automatic workspace memory + TUI sidebar/toasts** (`execute.after`, `experimental.idle`, `tui.tsx`): tracks edited files and fail→fix pairs off-turn, refreshes affected/stale records (`memory_write`), extracts high-signal `gotcha`/`decision`/`convention` candidates with `memory_search` dedup, stages deterministic `run_summary`, consolidates (`memory_consolidate`), and renders a live `sidebar.content` memory list + toast notifications in OpenCode's TUI.
+6. **Opt-in Tier 2 Immune Peer (`immunePeer: true` / `BASALT_IMMUNE_PEER=1`)**: runs off-turn adversarial review via `ctx.experimental.generate.text` over `session_diff`, workspace invariants, and deterministic `get_verifier_report` findings, optionally steers (`immuneAction: "steer"`), and updates an independent `Basalt Immune` TUI sidebar section + toast (`immune-state.json`).
 
 ## Options
 
@@ -27,6 +28,9 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | `autoMemory` | `true` | Automatically refresh stale memories, extract candidates, stage `run_summary`, and update TUI `memory-state.json` on `experimental.idle`. |
 | `memoryLlmExtract` | `true` | Use `ctx.experimental.generate.text` for staleness verdicts and candidate extraction (`false` = deterministic `run_summary` + consolidate only). |
 | `memoryModel` | `undefined` | Optional `"providerID/modelID"` or `{ providerID, id }` override for off-turn memory calls (also via `BASALT_MEMORY_MODEL`). When unset, picks the cheapest/fast chat model from the same provider as the active session model (falling back to the session model). |
+| `immunePeer` | `false` | Opt-in off-turn Tier 2 adversarial Immune Peer (also via `BASALT_IMMUNE_PEER=1`). |
+| `immuneModel` | `undefined` | Optional `"providerID/modelID"` or `{ providerID, id }` override for off-turn immune calls (also via `BASALT_IMMUNE_MODEL`). When unset, uses the active session model. |
+| `immuneAction` | `"warn"` | `"warn"` updates TUI sidebar + toast; `"steer"` also notifies the agent via `basalt_steer_peer` on high-severity findings. |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
 
 ## Distribution

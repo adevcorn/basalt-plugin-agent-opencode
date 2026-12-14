@@ -90,6 +90,12 @@ export type Options = {
    * provider as the active session model (falling back to the session model).
    */
   memoryModel?: ModelRefOption | string
+  /** Opt-in off-turn Tier 2 adversarial Immune Peer (default false). */
+  immunePeer?: boolean
+  /** Optional model override (`{ providerID, id }` or `"providerID/modelID"`) for off-turn immune passes. */
+  immuneModel?: ModelRefOption | string
+  /** How off-turn immune findings are surfaced: `"warn"` (TUI sidebar + toast) or `"steer"`. */
+  immuneAction?: "warn" | "steer"
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
 }
@@ -108,6 +114,9 @@ export type ResolvedOptions = {
   autoMemory: boolean
   memoryLlmExtract: boolean
   memoryModel?: ModelRefOption
+  immunePeer: boolean
+  immuneModel?: ModelRefOption
+  immuneAction: "warn" | "steer"
   debug: boolean
 }
 
@@ -125,6 +134,9 @@ export const DEFAULTS: ResolvedOptions = {
   autoMemory: true,
   memoryLlmExtract: true,
   memoryModel: undefined,
+  immunePeer: false,
+  immuneModel: undefined,
+  immuneAction: "warn",
   debug: false,
 }
 
@@ -240,10 +252,26 @@ export function loadOptions(
 
   const memoryModel =
     parseModelRef(rawMerged.memoryModel) ?? parseModelRef(env.BASALT_MEMORY_MODEL)
+  const immuneModel =
+    parseModelRef(rawMerged.immuneModel) ?? parseModelRef(env.BASALT_IMMUNE_MODEL)
+
+  const immuneExplicitlySet =
+    fileOptions.immunePeer !== undefined ||
+    envOptions.immunePeer !== undefined ||
+    (ctxOptions as Partial<Options> | undefined)?.immunePeer !== undefined
+  const envImmuneFlag = env.BASALT_IMMUNE_PEER?.trim().toLowerCase()
+  const immunePeer = immuneExplicitlySet
+    ? Boolean(rawMerged.immunePeer)
+    : envImmuneFlag === "1" || envImmuneFlag === "true"
+
+  const immuneAction: "warn" | "steer" = rawMerged.immuneAction === "steer" ? "steer" : "warn"
 
   const merged: ResolvedOptions = {
     ...rawMerged,
     memoryModel,
+    immunePeer,
+    immuneModel,
+    immuneAction,
   }
 
   if (!merged.mcpUrl && env.BASALT_MCP_URL) {
@@ -433,6 +461,30 @@ export type MemoryStateSnapshot = {
   toast?: MemoryToast
 }
 
+export type ImmuneFindingView = {
+  id: string
+  severity: "high" | "medium" | "low"
+  filePath: string
+  symbol?: string
+  summary: string
+  counterexample?: string
+  source: "red_team" | "deterministic"
+}
+
+export type ImmuneStateSnapshot = {
+  updatedAt: number
+  enabled: boolean
+  status: "idle" | "clean" | "findings"
+  findings: ImmuneFindingView[]
+  stats: {
+    total: number
+    high: number
+    medium: number
+    low: number
+  }
+  toast?: MemoryToast
+}
+
 export type FailFixPair = {
   tool: string
   errorSummary: string
@@ -449,6 +501,8 @@ export type SessionMemoryActivity = {
   agentWroteSummary: boolean
   lastProcessedFingerprint: string
   inFlight: boolean
+  lastImmuneFingerprint: string
+  immuneInFlight: boolean
 }
 
 export type GenerateTextFn = (input: {
@@ -465,6 +519,8 @@ export function createSessionMemoryActivity(): SessionMemoryActivity {
     agentWroteSummary: false,
     lastProcessedFingerprint: "",
     inFlight: false,
+    lastImmuneFingerprint: "",
+    immuneInFlight: false,
   }
 }
 
@@ -608,6 +664,14 @@ export function buildMemorySnapshot(
   }
 }
 
+function writeJsonSnapshot(targetPath: string, payload: unknown): void {
+  try {
+    writeFileSync(targetPath, JSON.stringify(payload, null, 2), "utf8")
+  } catch {
+    // Non-fatal: TUI snapshot is best-effort.
+  }
+}
+
 export function defaultMemoryStatePath(): string {
   return join(dirname(fileURLToPath(import.meta.url)), "memory-state.json")
 }
@@ -616,11 +680,18 @@ export function writeMemoryStateSnapshot(
   snapshot: MemoryStateSnapshot,
   targetPath: string = defaultMemoryStatePath(),
 ): void {
-  try {
-    writeFileSync(targetPath, JSON.stringify(snapshot, null, 2), "utf8")
-  } catch {
-    // Non-fatal: TUI snapshot is best-effort.
-  }
+  writeJsonSnapshot(targetPath, snapshot)
+}
+
+export function defaultImmuneStatePath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "immune-state.json")
+}
+
+export function writeImmuneStateSnapshot(
+  snapshot: ImmuneStateSnapshot,
+  targetPath: string = defaultImmuneStatePath(),
+): void {
+  writeJsonSnapshot(targetPath, snapshot)
 }
 
 function parseToolJson<T>(res: { content: string }): T | undefined {
@@ -971,6 +1042,258 @@ export async function runAutoMemoryPass(params: {
   return { refreshed, added, snapshot }
 }
 
+/**
+ * Pick which model performs off-turn Tier 2 immune calls:
+ * explicit `immuneModel` / `BASALT_IMMUNE_MODEL` override, or the active
+ * `sessionModel` itself (same provider, full reasoning strength).
+ */
+export function resolveImmuneModel(
+  configured: ModelRefOption | undefined,
+  sessionModel: ModelRefOption | undefined,
+): ModelRefOption | undefined {
+  return configured ?? sessionModel
+}
+
+type RawImmuneFinding = {
+  severity?: unknown
+  filePath?: unknown
+  file_path?: unknown
+  symbol?: unknown
+  summary?: unknown
+  counterexample?: unknown
+  id?: unknown
+}
+
+function normalizeSeverity(value: unknown): "high" | "medium" | "low" {
+  const s = typeof value === "string" ? value.trim().toLowerCase() : ""
+  if (s === "high" || s === "medium" || s === "low") return s
+  return "medium"
+}
+
+export function buildImmuneSnapshot(
+  findings: ImmuneFindingView[],
+  opts: { enabled: boolean; status: "idle" | "clean" | "findings"; toast?: MemoryToast },
+): ImmuneStateSnapshot {
+  let high = 0
+  let medium = 0
+  let low = 0
+  for (const f of findings) {
+    if (f.severity === "high") high++
+    else if (f.severity === "low") low++
+    else medium++
+  }
+  return {
+    updatedAt: Date.now(),
+    enabled: opts.enabled,
+    status: opts.status,
+    findings: findings.slice(0, 20),
+    stats: {
+      total: findings.length,
+      high,
+      medium,
+      low,
+    },
+    ...(opts.toast ? { toast: opts.toast } : {}),
+  }
+}
+
+/**
+ * Off-turn Tier 2 adversarial Immune Peer:
+ *   1. Inspects `session_diff`, high-signal workspace memories, and any deterministic
+ *      findings already reported by `get_verifier_report`.
+ *   2. Calls `generateText` with a strict red-team prompt seeking ONLY concrete
+ *      bugs/regressions with a failing counterexample scenario.
+ *   3. Optionally steers the active peer via `basalt_steer_peer` on `high` findings
+ *      when `immuneAction === "steer"`.
+ *   4. Writes `immune-state.json` for the OpenCode TUI sidebar + toast.
+ */
+export async function runImmunePeerPass(params: {
+  mcpClient: Pick<ReturnType<typeof createMcpClient>, "callTool">
+  activity: SessionMemoryActivity
+  options: Pick<ResolvedOptions, "immunePeer" | "immuneModel" | "immuneAction">
+  generateText?: GenerateTextFn
+  statePath?: string
+}): Promise<{ findings: ImmuneFindingView[]; snapshot: ImmuneStateSnapshot }> {
+  const { mcpClient, activity, options, generateText, statePath } = params
+  if (!options.immunePeer) {
+    return {
+      findings: [],
+      snapshot: buildImmuneSnapshot([], { enabled: false, status: "idle" }),
+    }
+  }
+
+  const editedList = [...activity.editedPaths]
+  let diffSnippet = ""
+  try {
+    const diffRes = await mcpClient.callTool("session_diff", {})
+    diffSnippet = diffRes.content.slice(0, 6000)
+  } catch {
+    diffSnippet = editedList.length > 0 ? `Edited files: ${editedList.join(", ")}` : ""
+  }
+
+  if (editedList.length === 0 && !diffSnippet.trim()) {
+    const cleanSnapshot = buildImmuneSnapshot([], { enabled: true, status: "clean" })
+    writeImmuneStateSnapshot(cleanSnapshot, statePath)
+    return { findings: [], snapshot: cleanSnapshot }
+  }
+
+  // Best-effort workspace invariant context (gotchas/decisions/conventions)
+  const invariantLines: string[] = []
+  try {
+    const memRes = await mcpClient.callTool("memory_list", { limit: 12 })
+    const parsedMem = parseToolJson<{ records?: MemoryRecordView[] }>(memRes)
+    for (const rec of parsedMem?.records ?? []) {
+      const kind = rec.body?.kind
+      if (kind === "gotcha" || kind === "decision" || kind === "convention") {
+        invariantLines.push(`- [${kind}] ${formatRecordHeadline(rec)}`)
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+
+  // Best-effort deterministic immune findings from get_verifier_report
+  const combined: ImmuneFindingView[] = []
+  const seenKeys = new Set<string>()
+  const pushFinding = (finding: ImmuneFindingView) => {
+    const fp = normalizePathSlashes(finding.filePath || editedList[0] || "workspace")
+    const summary = finding.summary.replace(/\s+/g, " ").trim().slice(0, 180)
+    if (!summary) return
+    const key = `${fp.toLowerCase()}::${summary.toLowerCase()}`
+    if (seenKeys.has(key)) return
+    seenKeys.add(key)
+    combined.push({ ...finding, filePath: fp, summary })
+  }
+
+  try {
+    const reportRes = await mcpClient.callTool("get_verifier_report", {})
+    const report = parseToolJson<{
+      immune_findings?: RawImmuneFinding[]
+      findings?: RawImmuneFinding[]
+    }>(reportRes)
+    const detList = Array.isArray(report?.immune_findings)
+      ? report.immune_findings
+      : Array.isArray(report?.findings)
+        ? report.findings
+        : []
+    detList.forEach((item, idx) => {
+      const summary = typeof item?.summary === "string" ? item.summary : ""
+      if (!summary) return
+      pushFinding({
+        id: typeof item?.id === "string" && item.id ? item.id : `immune-det-${idx + 1}`,
+        severity: "high",
+        filePath:
+          typeof item?.file_path === "string"
+            ? item.file_path
+            : typeof item?.filePath === "string"
+              ? item.filePath
+              : "workspace",
+        ...(typeof item?.symbol === "string" && item.symbol.trim() ? { symbol: item.symbol.trim() } : {}),
+        summary,
+        ...(typeof item?.counterexample === "string" && item.counterexample.trim()
+          ? { counterexample: item.counterexample.trim().slice(0, 240) }
+          : {}),
+        source: "deterministic",
+      })
+    })
+  } catch {
+    // Non-fatal: report may not be available yet.
+  }
+
+  const modelRef = resolveImmuneModel(options.immuneModel, activity.sessionModel) as Model.Ref | undefined
+  if (generateText) {
+    try {
+      const prompt = [
+        "You are an adversarial red-team code reviewer (Basalt Tier 2 Immune Peer).",
+        "Examine ONLY the edited code and workspace invariants below for CONCRETE defects:",
+        "- Silent logic/invariant bugs, off-by-one/inverted conditions, broken cross-file contracts",
+        "- Unhandled error paths, race conditions, security/auth/injection vulnerabilities",
+        "Rules:",
+        "- Require a specific, concrete failing input or scenario (`counterexample`) for every finding.",
+        "- Do NOT report style nits, naming preferences, missing comments, or speculative refactors.",
+        "- Return `[]` if the changes look clean.",
+        'Return ONLY a JSON array (max 5 items): [{"severity":"high|medium|low","filePath":"...","symbol":"...","summary":"...","counterexample":"..."}].',
+        "",
+        editedList.length > 0 ? `Edited files: ${editedList.join(", ")}` : "",
+        invariantLines.length > 0 ? `Workspace invariants:\n${invariantLines.slice(0, 8).join("\n")}` : "",
+        diffSnippet ? `Session diff:\n${diffSnippet}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n")
+
+      const out = await generateText({ prompt, ...(modelRef ? { model: modelRef } : {}) })
+      const rawFindings = parseJsonArrayFromText<RawImmuneFinding>(out.text).slice(0, 5)
+      rawFindings.forEach((raw, idx) => {
+        const summary = typeof raw?.summary === "string" ? raw.summary : ""
+        if (!summary.trim()) return
+        const filePath =
+          typeof raw?.filePath === "string" && raw.filePath.trim()
+            ? raw.filePath
+            : typeof raw?.file_path === "string" && raw.file_path.trim()
+              ? raw.file_path
+              : editedList[0] ?? "workspace"
+        pushFinding({
+          id: `immune-rt-${idx + 1}`,
+          severity: normalizeSeverity(raw?.severity),
+          filePath,
+          ...(typeof raw?.symbol === "string" && raw.symbol.trim()
+            ? { symbol: raw.symbol.trim().slice(0, 80) }
+            : {}),
+          summary,
+          ...(typeof raw?.counterexample === "string" && raw.counterexample.trim()
+            ? { counterexample: raw.counterexample.trim().slice(0, 240) }
+            : {}),
+          source: "red_team",
+        })
+      })
+    } catch {
+      // Non-fatal: keep idle clean.
+    }
+  }
+
+  const highFindings = combined.filter((f) => f.severity === "high")
+  if (options.immuneAction === "steer" && highFindings.length > 0) {
+    try {
+      const steerLines = highFindings
+        .slice(0, 3)
+        .map(
+          (f) =>
+            `- [${f.filePath}${f.symbol ? `::${f.symbol}` : ""}] ${f.summary}` +
+            (f.counterexample ? ` (counterexample: ${f.counterexample})` : ""),
+        )
+      await mcpClient.callTool("basalt_steer_peer", {
+        message: `[Basalt Immune] High-severity finding(s) detected:\n${steerLines.join("\n")}`,
+      })
+    } catch {
+      // Non-fatal: steer tool may not be available in all sessions.
+    }
+  }
+
+  const toast: MemoryToast =
+    combined.length > 0
+      ? {
+          title: "Basalt Immune",
+          message:
+            `${combined.length} finding${combined.length === 1 ? "" : "s"}` +
+            (highFindings.length > 0 ? ` (${highFindings.length} high)` : "") +
+            `: ${combined[0].summary.slice(0, 72)}`,
+          variant: highFindings.length > 0 ? "error" : "warning",
+        }
+      : {
+          title: "Basalt Immune",
+          message: "Clean — no concrete defects found",
+          variant: "success",
+        }
+
+  const snapshot = buildImmuneSnapshot(combined, {
+    enabled: true,
+    status: combined.length > 0 ? "findings" : "clean",
+    toast,
+  })
+  writeImmuneStateSnapshot(snapshot, statePath)
+  return { findings: combined, snapshot }
+}
+
 function measureMessagesChars(messages: AnyMessage[]): number {
   let total = 0
   for (const m of messages) {
@@ -1122,6 +1445,9 @@ const plugin: Plugin.Plugin = {
           const initial = await fetchMemoryRecords(mcpClient)
           writeMemoryStateSnapshot(buildMemorySnapshot(initial))
         }
+        if (options.immunePeer) {
+          writeImmuneStateSnapshot(buildImmuneSnapshot([], { enabled: true, status: "idle" }))
+        }
       } catch (err) {
         console.error("[basalt] failed to initialize MCP tool proxy:", err)
       }
@@ -1185,11 +1511,13 @@ const plugin: Plugin.Plugin = {
         delete event.tools[name]
       }
 
-      if (options.autoMemory) {
+      if (options.autoMemory || options.immunePeer) {
         const act = getActivity(event.sessionID)
-        act.recentAssistantTexts = extractRecentAssistantTexts(
-          event.messages as unknown as AnyMessage[],
-        )
+        if (options.autoMemory) {
+          act.recentAssistantTexts = extractRecentAssistantTexts(
+            event.messages as unknown as AnyMessage[],
+          )
+        }
         if (event.model?.providerID && event.model?.id) {
           act.sessionModel = {
             providerID: String(event.model.providerID),
@@ -1216,9 +1544,9 @@ const plugin: Plugin.Plugin = {
         event.result = {
           summary: digest(event.messages as unknown as AnyMessage[]),
         }
-        if (options.autoMemory && mcpClient && mcpConnected) {
+        if (mcpClient && mcpConnected && (options.autoMemory || options.immunePeer)) {
           const act = getActivity(event.sessionID)
-          if (act.editedPaths.size > 0 || act.failFixPairs.length > 0) {
+          if (options.autoMemory && (act.editedPaths.size > 0 || act.failFixPairs.length > 0)) {
             void runAutoMemoryPass({
               mcpClient,
               activity: act,
@@ -1227,12 +1555,20 @@ const plugin: Plugin.Plugin = {
               listModels: ctx.model?.list ? async () => (await ctx.model.list()).data : undefined,
             })
           }
+          if (options.immunePeer && act.editedPaths.size > 0) {
+            void runImmunePeerPass({
+              mcpClient,
+              activity: act,
+              options,
+              generateText: ctx.experimental?.generate?.text,
+            })
+          }
         }
       })
     }
 
-    // ---- 3. Auto-memory tracking & off-turn idle maintenance --------------
-    if (options.autoMemory && mcpClient && mcpConnected) {
+    // ---- 3. Auto-memory & Immune Peer off-turn maintenance ----------------
+    if ((options.autoMemory || options.immunePeer) && mcpClient && mcpConnected) {
       await ctx.tool.hook("execute.after", (event) => {
         const act = getActivity(event.sessionID)
         for (const p of extractEditedPathsFromToolCall(event.tool, event.input)) {
@@ -1283,25 +1619,49 @@ const plugin: Plugin.Plugin = {
 
       await ctx.session.hook("experimental.idle", async (event) => {
         const act = getActivity(event.sessionID)
-        if (act.inFlight) return
-        const fingerprint = JSON.stringify({
-          edited: [...act.editedPaths].sort(),
-          fixes: act.failFixPairs.length,
-          summary: act.agentWroteSummary,
-        })
-        if (fingerprint === act.lastProcessedFingerprint) return
-        act.inFlight = true
-        try {
-          await runAutoMemoryPass({
-            mcpClient: mcpClient!,
-            activity: act,
-            options,
-            generateText: ctx.experimental?.generate?.text,
-            listModels: ctx.model?.list ? async () => (await ctx.model.list()).data : undefined,
+
+        if (options.autoMemory && !act.inFlight) {
+          const fingerprint = JSON.stringify({
+            edited: [...act.editedPaths].sort(),
+            fixes: act.failFixPairs.length,
+            summary: act.agentWroteSummary,
           })
-          act.lastProcessedFingerprint = fingerprint
-        } finally {
-          act.inFlight = false
+          if (fingerprint !== act.lastProcessedFingerprint) {
+            act.inFlight = true
+            try {
+              await runAutoMemoryPass({
+                mcpClient: mcpClient!,
+                activity: act,
+                options,
+                generateText: ctx.experimental?.generate?.text,
+                listModels: ctx.model?.list ? async () => (await ctx.model.list()).data : undefined,
+              })
+              act.lastProcessedFingerprint = fingerprint
+            } finally {
+              act.inFlight = false
+            }
+          }
+        }
+
+        if (options.immunePeer && !act.immuneInFlight && act.editedPaths.size > 0) {
+          const immuneFingerprint = JSON.stringify({
+            edited: [...act.editedPaths].sort(),
+            fixes: act.failFixPairs.length,
+          })
+          if (immuneFingerprint !== act.lastImmuneFingerprint) {
+            act.immuneInFlight = true
+            try {
+              await runImmunePeerPass({
+                mcpClient: mcpClient!,
+                activity: act,
+                options,
+                generateText: ctx.experimental?.generate?.text,
+              })
+              act.lastImmuneFingerprint = immuneFingerprint
+            } finally {
+              act.immuneInFlight = false
+            }
+          }
         }
       })
     }
