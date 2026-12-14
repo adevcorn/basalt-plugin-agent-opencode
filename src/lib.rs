@@ -170,17 +170,20 @@ pub fn prepare_opencode_launch(req: &AgentLaunchRequest) -> AgentLaunchPreparati
     let mut plugin_cfg = serde_json::json!({
         "tail": 10,
         "minMaskBytes": 2048,
+        "maskThresholdChars": 480000,
         "scope": "basalt",
         "maskEveryNSteps": 1,
         "deterministicCompaction": true,
         "hideTools": hide_tools,
-        "directTools": [
+        "directTools": [],
+        "pinnedTools": [
             "orient",
             "read_file",
             "replace_file_content",
             "write_file",
             "search_code",
-            "verify"
+            "verify",
+            "check"
         ],
         "debug": false
     });
@@ -937,21 +940,24 @@ mod tests {
             serde_json::from_str(&prep.workspace_files[2].content).unwrap();
         assert_eq!(cfg_val["mcpUrl"], "http://127.0.0.1:45678/mcp");
         assert_eq!(cfg_val["scope"], "basalt");
+        assert_eq!(cfg_val["maskThresholdChars"], 480000);
         assert_eq!(cfg_val["deterministicCompaction"], true);
         assert_eq!(cfg_val["debug"], false);
         assert_eq!(
             cfg_val["hideTools"],
             serde_json::json!(["read", "edit", "write", "patch", "grep", "glob", "list"])
         );
+        assert_eq!(cfg_val["directTools"], serde_json::json!([]));
         assert_eq!(
-            cfg_val["directTools"],
+            cfg_val["pinnedTools"],
             serde_json::json!([
                 "orient",
                 "read_file",
                 "replace_file_content",
                 "write_file",
                 "search_code",
-                "verify"
+                "verify",
+                "check"
             ])
         );
     }

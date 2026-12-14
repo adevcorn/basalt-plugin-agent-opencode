@@ -14,13 +14,15 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `mcpUrl` | `BASALT_MCP_URL` | Basalt session MCP HTTP endpoint. |
-| `tail` | `10` | Assistant steps kept verbatim (paper default M=10). |
+| `tail` | `10` | Assistant steps kept verbatim when bulk masking runs. |
 | `minMaskBytes` | `2048` | Only mask tool outputs at least this size. |
+| `maskThresholdChars` | `480000` | Bulk-masking threshold in message chars (~120k tokens). Keeps prefix strictly append-only below threshold; `0` disables masking. |
 | `scope` | `"basalt"` | `"basalt"` masks only Basalt tool outputs; `"all"` masks every tool output. |
-| `maskEveryNSteps` | `1` | Advance mask boundary every N new steps (cache-locality knob). |
+| `maskEveryNSteps` | `1` | Advance mask boundary at most every N steps once over `maskThresholdChars`. |
 | `deterministicCompaction` | `true` | Replace the LLM compaction summarizer. |
 | `hideTools` | `["read","edit","write","patch","grep","glob","list"]` | Tool names removed from the request entirely. |
-| `directTools` | `["orient","read_file","replace_file_content","write_file","search_code","verify"]` | Basalt tools promoted to top-level (`codemode: false`); remaining Basalt tools stay in Code Mode (`tools.basalt.*`). |
+| `directTools` | `[]` | Basalt tools promoted to top-level (`codemode: false`); empty by default so all Basalt tools stay in Code Mode. |
+| `pinnedTools` | `["orient","read_file","replace_file_content","write_file","search_code","verify","check"]` | Basalt tools pinned in Code Mode (`codemode: { pinned: true }`). |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
 
 ## Distribution

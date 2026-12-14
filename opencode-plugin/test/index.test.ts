@@ -8,6 +8,7 @@ import plugin, {
   DEFAULTS,
   DEFAULT_DIRECT_TOOLS,
   DEFAULT_HIDE_TOOLS,
+  DEFAULT_PINNED_TOOLS,
   digest,
   loadOptions,
   type AnyMessage,
@@ -49,10 +50,13 @@ describe("loadOptions", () => {
     }
   })
 
-  test("defaults hide overlapping built-ins, set directTools, and keep debug off", () => {
+  test("defaults keep tools in Code Mode, pin core tools, and gate masking at 480k chars", () => {
     const resolved = loadOptions({}, {}, "/nonexistent/config.json")
     expect(resolved.hideTools).toEqual([...DEFAULT_HIDE_TOOLS])
     expect(resolved.directTools).toEqual([...DEFAULT_DIRECT_TOOLS])
+    expect(resolved.directTools).toEqual([])
+    expect(resolved.pinnedTools).toEqual([...DEFAULT_PINNED_TOOLS])
+    expect(resolved.maskThresholdChars).toBe(480_000)
     expect(resolved.scope).toBe("basalt")
     expect(resolved.debug).toBe(false)
     expect(resolved.deterministicCompaction).toBe(true)
@@ -74,15 +78,52 @@ describe("applyTailMasking", () => {
     }
   }
 
-  test("preserves maskedThrough on intermediate turns when maskEveryNSteps > 1", () => {
+  test("stays strictly append-only below maskThresholdChars and never mutates system", () => {
     const state = new Map<string, MaskState>()
     const basaltTools = new Set(["read_file", "orient"])
-    const opts = { tail: 2, minMaskBytes: 100, scope: "basalt" as const, maskEveryNSteps: 3 }
+    const opts = {
+      tail: 2,
+      minMaskBytes: 100,
+      maskThresholdChars: 2000,
+      scope: "basalt" as const,
+      maskEveryNSteps: 1,
+    }
 
-    // Turn 1: 3 assistant turns (> tail=2). Initializes maskedThrough = 0.
+    const msgs = [
+      makeAssistantTurn("read_file", 300),
+      makeAssistantTurn("read_file", 300),
+      makeAssistantTurn("orient", 300),
+      makeAssistantTurn("orient", 300),
+    ]
+    const sys = [{ type: "text", text: "static system prompt" }]
+    const saved = applyTailMasking(
+      { sessionID: "s-below", messages: msgs, system: sys },
+      state,
+      opts,
+      basaltTools,
+    )
+    expect(saved).toBe(0)
+    expect((msgs[0].content as any)[0].result.value).toBe("x".repeat(300))
+    expect(sys).toEqual([{ type: "text", text: "static system prompt" }])
+    expect(state.has("s-below")).toBe(false)
+  })
+
+  test("bulk-masks once threshold is crossed, keeps prefix frozen below threshold, and never mutates system", () => {
+    const state = new Map<string, MaskState>()
+    const basaltTools = new Set(["read_file", "orient"])
+    const opts = {
+      tail: 2,
+      minMaskBytes: 100,
+      maskThresholdChars: 1000,
+      scope: "basalt" as const,
+      maskEveryNSteps: 1,
+    }
+
+    // Crosses 1000 chars (4 * 300 = 1200 >= 1000): bulk-masks 0..=1.
     const msgs1 = [
       makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("bash", 300),
+      makeAssistantTurn("orient", 300),
+      makeAssistantTurn("orient", 300),
       makeAssistantTurn("orient", 300),
     ]
     const sys1: Array<{ type: string; text: string }> = []
@@ -93,72 +134,44 @@ describe("applyTailMasking", () => {
       basaltTools,
     )
     expect(saved1).toBeGreaterThan(0)
+    expect(sys1).toEqual([]) // never mutates system prompt!
     expect((msgs1[0].content as any)[0].result.value).toContain("[Basalt Mask]")
-    expect(sys1.length).toBe(1)
+    expect((msgs1[1].content as any)[0].result.value).toContain("[Basalt Mask]")
+    expect((msgs1[2].content as any)[0].result.value).toBe("x".repeat(300))
+    expect((msgs1[3].content as any)[0].result.value).toBe("x".repeat(300))
+    expect(state.get("s1")?.maskedThrough).toBe(1)
 
-    // Turn 2: 4 assistant turns. stepsSinceMask=1 < 3, so maskedThrough stays 0,
-    // AND message 0 MUST STILL BE MASKED on this fresh outgoing message list!
+    // Next turn: after applying maskedThrough=1 (~240 chars) + turns 2,3,4 (~700 chars),
+    // total is below 1000 chars, so maskedThrough stays frozen at 1 (turn 2 is NOT masked)!
     const msgs2 = [
       makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("read_file", 300),
       makeAssistantTurn("orient", 300),
-      makeAssistantTurn("orient", 300),
+      makeAssistantTurn("orient", 200),
+      makeAssistantTurn("orient", 200),
+      makeAssistantTurn("orient", 200),
     ]
-    const sys2: Array<{ type: string; text: string }> = []
     const saved2 = applyTailMasking(
-      { sessionID: "s1", messages: msgs2, system: sys2 },
+      { sessionID: "s1", messages: msgs2, system: [] },
       state,
       opts,
       basaltTools,
     )
     expect(saved2).toBeGreaterThan(0)
     expect((msgs2[0].content as any)[0].result.value).toContain("[Basalt Mask]")
-    expect((msgs2[1].content as any)[0].result.value).toBe("x".repeat(300))
-
-    // Turn 3: 5 assistant turns. stepsSinceMask=2 < 3 -> still maskedThrough = 0.
-    const msgs3 = [
-      makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("orient", 300),
-      makeAssistantTurn("orient", 300),
-    ]
-    applyTailMasking(
-      { sessionID: "s1", messages: msgs3, system: [] },
-      state,
-      opts,
-      basaltTools,
-    )
-    expect((msgs3[0].content as any)[0].result.value).toContain("[Basalt Mask]")
-    expect((msgs3[1].content as any)[0].result.value).toBe("x".repeat(300))
-
-    // Turn 4: 6 assistant turns. stepsSinceMask=3 >= 3 -> advances maskedThrough to 3!
-    const msgs4 = [
-      makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("read_file", 300),
-      makeAssistantTurn("bash", 300),
-      makeAssistantTurn("orient", 300),
-      makeAssistantTurn("orient", 300),
-      makeAssistantTurn("orient", 300),
-    ]
-    applyTailMasking(
-      { sessionID: "s1", messages: msgs4, system: [] },
-      state,
-      opts,
-      basaltTools,
-    )
-    expect((msgs4[0].content as any)[0].result.value).toContain("[Basalt Mask]")
-    expect((msgs4[1].content as any)[0].result.value).toContain("[Basalt Mask]")
-    // bash is NOT masked under scope: "basalt"
-    expect((msgs4[2].content as any)[0].result.value).toBe("x".repeat(300))
-    expect((msgs4[3].content as any)[0].result.value).toContain("[Basalt Mask]")
-    // tail (4, 5) remain verbatim
-    expect((msgs4[4].content as any)[0].result.value).toBe("x".repeat(300))
+    expect((msgs2[1].content as any)[0].result.value).toContain("[Basalt Mask]")
+    expect((msgs2[2].content as any)[0].result.value).toBe("x".repeat(200))
+    expect(state.get("s1")?.maskedThrough).toBe(1)
   })
 
   test("masks pure-Basalt Code Mode execute results under scope: basalt while leaving browser intact", () => {
     const state = new Map<string, MaskState>()
-    const opts = { tail: 1, minMaskBytes: 100, scope: "basalt" as const, maskEveryNSteps: 1 }
+    const opts = {
+      tail: 1,
+      minMaskBytes: 100,
+      maskThresholdChars: 500,
+      scope: "basalt" as const,
+      maskEveryNSteps: 1,
+    }
 
     const msgs: AnyMessage[] = [
       {
@@ -326,7 +339,7 @@ describe("digest & setup", () => {
     if (typeof cleanup === "function") await cleanup()
   })
 
-  test("plugin setup sets codemode: false only on directTools", async () => {
+  test("plugin setup pins pinnedTools in Code Mode, promotes directTools, and leaves others in catalog", async () => {
     const addedTools: Array<{ name: string; options?: unknown }> = []
     const originalFetch = globalThis.fetch
 
@@ -348,6 +361,7 @@ describe("digest & setup", () => {
             result: {
               tools: [
                 { name: "orient", description: "Orient", inputSchema: { type: "object" } },
+                { name: "read_file", description: "Read", inputSchema: { type: "object" } },
                 { name: "get_call_graph", description: "Graph", inputSchema: { type: "object" } },
               ],
             },
@@ -360,7 +374,11 @@ describe("digest & setup", () => {
 
     try {
       const mockCtx: any = {
-        options: { mcpUrl: "http://127.0.0.1:9999/mcp", debug: false },
+        options: {
+          mcpUrl: "http://127.0.0.1:9999/mcp",
+          directTools: ["read_file"],
+          debug: false,
+        },
         tool: {
           transform: async (cb: (editor: any) => void) => {
             cb({
@@ -377,8 +395,10 @@ describe("digest & setup", () => {
 
       const cleanup = await plugin.setup(mockCtx)
       const orient = addedTools.find((t) => t.name === "orient")
+      const readFile = addedTools.find((t) => t.name === "read_file")
       const graph = addedTools.find((t) => t.name === "get_call_graph")
-      expect(orient?.options).toEqual({ codemode: false })
+      expect(orient?.options).toEqual({ codemode: { pinned: true } })
+      expect(readFile?.options).toEqual({ codemode: false })
       expect(graph?.options).toBeUndefined()
       if (typeof cleanup === "function") await cleanup()
     } finally {

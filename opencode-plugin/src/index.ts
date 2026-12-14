@@ -29,13 +29,16 @@ export const DEFAULT_HIDE_TOOLS = [
   "list",
 ] as const
 
-export const DEFAULT_DIRECT_TOOLS = [
+export const DEFAULT_DIRECT_TOOLS = [] as const
+
+export const DEFAULT_PINNED_TOOLS = [
   "orient",
   "read_file",
   "replace_file_content",
   "write_file",
   "search_code",
   "verify",
+  "check",
 ] as const
 
 export type Options = {
@@ -45,9 +48,16 @@ export type Options = {
   tail?: number
   /** Only mask tool outputs at least this many chars (default 2048). */
   minMaskBytes?: number
+  /**
+   * Bulk context-size threshold (chars) before observation masking runs.
+   * Keeps the prompt prefix strictly append-only (preserving provider prompt
+   * caches) until total message chars reach this limit (~120k tokens).
+   * Set to `0` to disable observation masking completely.
+   */
+  maskThresholdChars?: number
   /** "basalt" masks only Basalt tool outputs; "all" masks every tool output. */
   scope?: "basalt" | "all"
-  /** Advance the mask boundary at most every N new steps (cache-locality knob). */
+  /** Advance the mask boundary at most every N steps once over threshold. */
   maskEveryNSteps?: number
   /** Replace OpenCode's LLM compaction with a deterministic digest. */
   deterministicCompaction?: boolean
@@ -55,6 +65,8 @@ export type Options = {
   hideTools?: string[]
   /** Basalt tool names promoted out of Code Mode (`codemode: false`). */
   directTools?: string[]
+  /** Basalt tool names pinned in Code Mode (`codemode: { pinned: true }`). */
+  pinnedTools?: string[]
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
 }
@@ -63,11 +75,13 @@ export type ResolvedOptions = {
   mcpUrl?: string
   tail: number
   minMaskBytes: number
+  maskThresholdChars: number
   scope: "basalt" | "all"
   maskEveryNSteps: number
   deterministicCompaction: boolean
   hideTools: string[]
   directTools: string[]
+  pinnedTools: string[]
   debug: boolean
 }
 
@@ -75,11 +89,13 @@ export const DEFAULTS: ResolvedOptions = {
   mcpUrl: undefined,
   tail: 10,
   minMaskBytes: 2048,
+  maskThresholdChars: 480_000,
   scope: "basalt",
   maskEveryNSteps: 1,
   deterministicCompaction: true,
   hideTools: [...DEFAULT_HIDE_TOOLS],
   directTools: [...DEFAULT_DIRECT_TOOLS],
+  pinnedTools: [...DEFAULT_PINNED_TOOLS],
   debug: false,
 }
 
@@ -297,50 +313,39 @@ export function createMcpClient(
   return { request, notify, initializeAndListTools, callTool }
 }
 
-/**
- * Apply tail-window observation masking to `event.messages` in place.
- *
- * `maskedThrough` advances at most every `maskEveryNSteps` turns, while every
- * intermediate turn still re-applies masking up to `maskedThrough` so the
- * outgoing prefix stays identical and preserves provider prompt caches.
- */
-export function applyTailMasking(
-  event: {
-    sessionID: string
-    messages: AnyMessage[]
-    system: Array<{ type: string; text: string }>
-  },
-  state: Map<string, MaskState>,
-  options: Pick<ResolvedOptions, "tail" | "minMaskBytes" | "scope" | "maskEveryNSteps">,
-  basaltToolNames: ReadonlySet<string>,
-): number {
-  const messages = event.messages
-  const stepIndexes: number[] = []
-  messages.forEach((m, i) => {
-    if (m?.role === "assistant") stepIndexes.push(i)
-  })
-
-  const key = event.sessionID
-  const s = state.get(key) ?? { maskedThrough: -1, stepsSinceMask: 0 }
-
-  if (stepIndexes.length > options.tail) {
-    const boundary = stepIndexes[stepIndexes.length - options.tail - 1]
-    const every = Math.max(1, options.maskEveryNSteps)
-    s.stepsSinceMask += 1
-    if (s.stepsSinceMask >= every || s.maskedThrough < 0) {
-      s.stepsSinceMask = 0
-      s.maskedThrough = Math.max(s.maskedThrough, boundary)
+function measureMessagesChars(messages: AnyMessage[]): number {
+  let total = 0
+  for (const m of messages) {
+    if (typeof m?.content === "string") {
+      total += m.content.length
+      continue
     }
-    state.set(key, s)
+    for (const part of partsOf(m)) {
+      if (typeof part.text === "string") {
+        total += part.text.length
+      }
+      if (part.type === "tool-result") {
+        total += resultTextOf(part)?.length ?? 0
+      } else if (part.type === "tool-call" && part.input !== undefined) {
+        total += typeof part.input === "string" ? part.input.length : JSON.stringify(part.input).length
+      }
+    }
   }
+  return total
+}
 
-  if (s.maskedThrough < 0) return 0
-
-  const executeInputs = collectExecuteInputs(messages)
-
+function maskRange(
+  messages: AnyMessage[],
+  fromIndex: number,
+  toIndex: number,
+  options: Pick<ResolvedOptions, "minMaskBytes" | "scope">,
+  basaltToolNames: ReadonlySet<string>,
+  executeInputs: ReadonlyMap<string, string>,
+): number {
   let saved = 0
-  const limit = Math.min(s.maskedThrough, messages.length - 1)
-  for (let i = 0; i <= limit; i++) {
+  const start = Math.max(0, fromIndex)
+  const end = Math.min(toIndex, messages.length - 1)
+  for (let i = start; i <= end; i++) {
     const content = messages[i]?.content
     if (!Array.isArray(content)) continue
     for (const part of content as AnyPart[]) {
@@ -357,15 +362,73 @@ export function applyTailMasking(
       part.result = { type: "text", value: placeholder }
     }
   }
+  return saved
+}
 
-  if (saved > 0) {
-    event.system.push({
-      type: "text",
-      text:
-        `[Basalt] ${saved} chars of older tool output were elided to save context. ` +
-        `Regenerate via orient/read_file(delta) when actually needed.`,
-    })
+/**
+ * Apply bulk-threshold observation masking to `event.messages` in place.
+ *
+ * Keeps the prompt prefix strictly append-only (zero mutations, zero `system`
+ * edits) while total context is below `maskThresholdChars`. Once crossed,
+ * advances `maskedThrough` in bulk to `tail` steps from the end and keeps
+ * `0..=maskedThrough` deterministic on subsequent turns so provider prompt
+ * caches stay intact.
+ */
+export function applyTailMasking(
+  event: {
+    sessionID: string
+    messages: AnyMessage[]
+    system?: Array<{ type: string; text: string }>
+  },
+  state: Map<string, MaskState>,
+  options: Pick<
+    ResolvedOptions,
+    "tail" | "minMaskBytes" | "maskThresholdChars" | "scope" | "maskEveryNSteps"
+  >,
+  basaltToolNames: ReadonlySet<string>,
+): number {
+  if (options.maskThresholdChars <= 0) return 0
+
+  const messages = event.messages
+  const key = event.sessionID
+  const s = state.get(key) ?? { maskedThrough: -1, stepsSinceMask: 0 }
+  const executeInputs = collectExecuteInputs(messages)
+
+  let saved = 0
+  if (s.maskedThrough >= 0) {
+    saved += maskRange(messages, 0, s.maskedThrough, options, basaltToolNames, executeInputs)
   }
+
+  const currentChars = measureMessagesChars(messages)
+  if (currentChars < options.maskThresholdChars) {
+    return saved
+  }
+
+  const stepIndexes: number[] = []
+  messages.forEach((m, i) => {
+    if (m?.role === "assistant") stepIndexes.push(i)
+  })
+  if (stepIndexes.length <= options.tail) {
+    return saved
+  }
+
+  const boundary = stepIndexes[stepIndexes.length - options.tail - 1]
+  if (boundary <= s.maskedThrough) {
+    return saved
+  }
+
+  const every = Math.max(1, options.maskEveryNSteps)
+  s.stepsSinceMask += 1
+  if (s.stepsSinceMask >= every || s.maskedThrough < 0) {
+    const prev = s.maskedThrough
+    s.stepsSinceMask = 0
+    s.maskedThrough = boundary
+    state.set(key, s)
+    saved += maskRange(messages, prev + 1, s.maskedThrough, options, basaltToolNames, executeInputs)
+  } else {
+    state.set(key, s)
+  }
+
   return saved
 }
 
@@ -399,6 +462,7 @@ const plugin: Plugin.Plugin = {
       options.mcpUrl && !mcpConnected ? [] : options.hideTools
 
     const directSet = new Set(options.directTools)
+    const pinnedSet = new Set(options.pinnedTools)
 
     await ctx.tool.transform((editor) => {
       for (const name of effectiveHideTools) {
@@ -412,11 +476,16 @@ const plugin: Plugin.Plugin = {
             type: "object",
             properties: {},
           }) as JsonSchema.JsonSchema
+          const codemodeOpt = directSet.has(tool.name)
+            ? { options: { codemode: false } }
+            : pinnedSet.has(tool.name)
+              ? { options: { codemode: { pinned: true } } }
+              : {}
           editor.add({
             name: tool.name,
             description: tool.description ?? tool.name,
             input: inputSchema,
-            ...(directSet.has(tool.name) ? { options: { codemode: false } } : {}),
+            ...codemodeOpt,
             execute: async (args) => mcpClient!.callTool(tool.name, args),
           })
         }
