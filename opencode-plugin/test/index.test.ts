@@ -4,6 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin, {
   applyTailMasking,
+  buildImmuneSnapshot,
+  buildMemorySnapshot,
   createMcpClient,
   createSessionMemoryActivity,
   createSteerCapturingMcpClient,
@@ -825,6 +827,8 @@ describe("auto-memory & TUI", () => {
       expect(resFindings.findings.length).toBe(1)
       expect(resFindings.findings[0].severity).toBe("high")
       expect(resFindings.snapshot.status).toBe("findings")
+      expect(typeof resFindings.snapshot.checkedAt).toBe("number")
+      expect(resFindings.snapshot.summary).toContain("1 finding (1 high")
       expect(resFindings.snapshot.stats.high).toBe(1)
       expect(resFindings.snapshot.toast?.title).toBe("Basalt Immune")
       expect(resFindings.snapshot.toast?.variant).toBe("error")
@@ -851,6 +855,36 @@ describe("auto-memory & TUI", () => {
   })
 
   test("parseCheckResult and refreshSessionDashboard track staged files, checkpoints, peers, and off-turn check", async () => {
+    const builtMemSnap = buildMemorySnapshot([
+      {
+        id: "mem-1",
+        status: "active",
+        importance: 0.9,
+        confidence: 0.85,
+        updatedAt: "2026-12-15T00:00:00Z",
+        tags: ["auth", "security"],
+        body: {
+          kind: "decision",
+          choice: "Use HMAC SHA-256",
+          rationale: "Constant-time verify",
+          summary: "HMAC decision",
+        },
+        edges: [
+          { target: "file", path: "src/auth.ts" },
+          { target: "symbol", name: "verifyToken" },
+        ],
+      },
+    ])
+    expect(builtMemSnap.records[0].body).toContain("rationale: Constant-time verify")
+    expect(builtMemSnap.records[0].tags).toEqual(["auth", "security"])
+    expect(builtMemSnap.records[0].symbols).toEqual(["verifyToken"])
+    expect(builtMemSnap.records[0].confidence).toBe(0.85)
+    expect(builtMemSnap.records[0].updatedAt).toBe("2026-12-15T00:00:00Z")
+
+    const builtImmSnap = buildImmuneSnapshot([], { enabled: true, status: "clean" })
+    expect(typeof builtImmSnap.checkedAt).toBe("number")
+    expect(builtImmSnap.summary).toContain("Clean")
+
     expect(parseCheckResult("check", JSON.stringify({ passed: true }))).toEqual({
       status: "passed",
       tool: "check",
@@ -869,12 +903,14 @@ describe("auto-memory & TUI", () => {
       tool: "check",
       errorCount: 1,
       summary: '{"file":"src/app.ts","message":"TS2322 type error"}',
+      errorLines: ["src/app.ts: TS2322 type error"],
     })
     expect(parseCheckResult("verify", "Error: missing semicolon", true)).toEqual({
       status: "failed",
       tool: "verify",
       errorCount: 1,
       summary: "Error: missing semicolon",
+      errorLines: ["Error: missing semicolon"],
     })
 
     const dir = mkdtempSync(join(tmpdir(), "basalt-session-dash-"))
@@ -951,11 +987,20 @@ describe("auto-memory & TUI", () => {
       expect(snap1.staged.deletions).toBe(2)
       expect(snap1.verify.status).toBe("failed")
       expect(snap1.verify.errorCount).toBe(2)
-      expect(snap1.checkpoints).toEqual({ count: 2, latestLabel: "pre-edit" })
+      expect(snap1.verify.errorLines).toEqual(["2 TypeScript errors"])
+      expect(snap1.checkpoints).toEqual({
+        count: 2,
+        latestLabel: "pre-edit",
+        items: [
+          { id: "1", label: "start" },
+          { id: "2", label: "pre-edit" },
+        ],
+      })
       expect(snap1.peers.active).toEqual([
         { sessionId: "3", name: "reviewer-peer", status: "running" },
       ])
       expect(snap1.peers.conflicts).toBe(1)
+      expect(snap1.peers.conflictDetails).toEqual([{ path: "src/app.ts" }])
       expect(snap1.toast?.title).toBe("Basalt Check")
       expect(snap1.toast?.variant).toBe("warning")
       expect(sentSteers.length).toBe(1)
@@ -1161,8 +1206,11 @@ describe("auto-memory & TUI", () => {
       }
 
       const cleanup = createTuiSetup(statePath, immunePath, sessionPath)(mockTuiCtx)
-      expect(slots.length).toBe(1)
+      expect(slots.length).toBe(4)
       expect(slots[0].append).toBe("sidebar.content")
+      expect(slots[1].append).toBe("prompt.footer.status")
+      expect(slots[2].append).toBe("session.composer.top")
+      expect(slots[3].append).toBe("session.panel")
       expect(stores["basalt-memory"].stats.total).toBe(1)
       expect(stores["basalt-immune"].enabled).toBe(true)
       expect(stores["basalt-session"].staged.count).toBe(1)
@@ -1171,10 +1219,19 @@ describe("auto-memory & TUI", () => {
       const rendered = slots[0].render?.()
       expect(rendered?.type).toBe("box")
       const initialStr = JSON.stringify(rendered)
-      expect(initialStr).toContain("Basalt Session (1 staged +14/-3 | check: pass | 1 ckpt)")
+      expect(initialStr).toContain("BASALT SESSION")
+      expect(initialStr).toContain("1 staged")
+      expect(initialStr).toContain("check ✓")
+      expect(initialStr).toContain("1 ckpt")
       expect(initialStr).toContain("reviewer-peer (running)")
-      expect(initialStr).toContain("Basalt Memory")
-      expect(initialStr).toContain("Basalt Immune (idle)")
+      expect(initialStr).toContain("MEMORIES")
+      expect(initialStr).toContain("IMMUNE")
+
+      const footerRendered = slots[1].render?.()
+      const footerStr = JSON.stringify(footerRendered)
+      expect(footerStr).toContain("Basalt")
+      expect(footerStr).toContain("1 staged")
+      expect(footerStr).toContain("1 mem")
 
       // Update all three snapshots with toasts and simulate idle event
       writeFileSync(
@@ -1230,7 +1287,7 @@ describe("auto-memory & TUI", () => {
       expect(stores["basalt-memory"].stats.pending).toBe(1)
       expect(stores["basalt-immune"].stats.high).toBe(1)
       expect(stores["basalt-session"].verify.status).toBe("failed")
-      expect(JSON.stringify(slots[0].render?.())).toContain("Empty token bypasses verification")
+      expect(JSON.stringify(slots[0].render?.())).toContain("Empty token bypasses")
 
       cleanup()
     } finally {

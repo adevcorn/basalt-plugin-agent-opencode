@@ -6,10 +6,28 @@ Basalt integration for OpenCode (**`basalt open --agent opencode .`** and manage
 2. **Built-in tool scoping** (`hideTools`): removes overlapping OpenCode built-ins (`read`, `edit`, `write`, `patch`, `grep`, `glob`, `list` by default) while keeping `bash` governed by `opencode.json` permissions.
 3. **Cache-safe bulk observation masking** (`context` hook): keeps the prompt prefix strictly append-only until `maskThresholdChars` (default `480000` chars), then performs a bulk sweep up to `tail` steps from the end.
 4. **Deterministic compaction** (`compaction` hook): supplies `event.result.summary` with a zero-LLM-call digest (goal echo, tool-usage ledger, files touched, last assistant state).
-5. **Automatic workspace memory + TUI sidebar/toasts** (`execute.after`, `experimental.idle`, `tui.tsx`): tracks edited files and fail→fix pairs off-turn, refreshes affected/stale records (`memory_write`), extracts high-signal `gotcha`/`decision`/`convention` candidates with `memory_search` dedup, stages deterministic `run_summary`, consolidates (`memory_consolidate`), and renders a live `sidebar.content` memory list + toast notifications in OpenCode's TUI.
-6. **Opt-in Tier 2 Immune Peer (`immunePeer: true` / `BASALT_IMMUNE_PEER=1`)**: runs off-turn adversarial review via `ctx.experimental.generate.text` over `session_diff`, workspace invariants, and deterministic `get_verifier_report` findings, optionally steers (`immuneAction: "steer"`), and updates an independent `Basalt Immune` TUI sidebar section + toast (`immune-state.json`).
-7. **Live Basalt Session dashboard + optional idle `check` (`sessionDashboard`, `autoCheckOnIdle`, `autoCheckAction`)**: surfaces staged files (`session_diff`), latest `verify`/`check` status, checkpoint count (`basalt_checkpoint_list`), active peer fleet (`list_sessions`), and `peer_conflict_radar` warnings in a `Basalt Session` TUI sidebar section (`session-state.json`).
+5. **Automatic workspace memory + TUI sidebar/toasts** (`execute.after`, `experimental.idle`, `tui.tsx`): tracks edited files and fail→fix pairs off-turn, refreshes affected/stale records (`memory_write`), extracts high-signal `gotcha`/`decision`/`convention` candidates with `memory_search` dedup, stages deterministic `run_summary`, consolidates (`memory_consolidate`), and updates `memory-state.json`.
+6. **Opt-in Tier 2 Immune Peer (`immunePeer: true` / `BASALT_IMMUNE_PEER=1`)**: runs off-turn adversarial review via `ctx.experimental.generate.text` over `session_diff`, workspace invariants, and deterministic `get_verifier_report` findings, optionally steers (`immuneAction: "steer"`), and writes `immune-state.json`.
+7. **Live Basalt Session dashboard + optional idle `check` (`sessionDashboard`, `autoCheckOnIdle`, `autoCheckAction`)**: surfaces staged files (`session_diff`), latest `verify`/`check` status, checkpoint count/items (`basalt_checkpoint_list`), active peer fleet (`list_sessions`), and `peer_conflict_radar` details in `session-state.json`.
 8. **Automatic steer-queue delivery (`autoSteerDelivery`)**: drains `get_steer_queue` on `prompt` / `experimental.idle` and captures piggybacked `steers` from background MCP calls, forwarding them into the active OpenCode session via `ctx.session.synthetic` (`delivery: "steer", resume: false`).
+9. **Multi-surface themed TUI (`src/tui.tsx`)**:
+   - **`sidebar.content`**: color-coded `BASALT SESSION`, `MEMORIES`, and `IMMUNE` sections using `ctx.theme` (`resolvePalette` with dark/light fallbacks).
+   - **`prompt.footer.status`**: always-visible 1-line status pill (`Basalt · N staged +add/-del · check ✓/✗ · N mem`) shown even when the sidebar is collapsed.
+   - **`session.composer.top`**: dismissible alert banner shown only on high-severity Immune findings, failed `check`/`verify`, or peer conflicts.
+   - **`session.panel` ("Basalt Inspector")**: tabbed interactive side/fullscreen panel (`Session`, `Memory`, `Immune`, `Peers`) with responsive side-by-side or stacked layout.
+   - **Slash commands, command palette & dialogs**: `/basalt [tab]` (or `ctrl+x b`), `/memories` (`/mem`), `/immune`, `/checkpoints` (`/ckpt`), and `Dismiss Basalt Alert Banner` with fuzzy-searchable `ui.dialog.select` pickers and detail modals.
+   - **Blurred desktop alerts**: triggers `ctx.attention.notify` (`when: "blurred"`) on new high Immune findings or failed idle checks.
+
+### Basalt Inspector (`session.panel`) Keybindings
+
+Active when the `Basalt Inspector` panel is focused:
+
+- `1`–`4`, `h`/`l`, `left`/`right`, `tab`/`shift+tab`: switch between `Session`, `Memory`, `Immune`, and `Peers` tabs
+- `j`/`k`, `down`/`up`: move selection in the list pane
+- `m`: cycle memory filter (`all` → `stale` → `staged`) on the `Memory` tab
+- `f`: toggle panel / fullscreen presentation
+- `r`: refresh snapshots from disk
+- `q` / `Esc`: close the Inspector panel
 
 ## Options
 

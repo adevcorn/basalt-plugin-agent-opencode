@@ -1,8 +1,13 @@
 // Basalt OpenCode plugin — TUI part.
 //
-// Renders live Basalt Workspace Memory and Tier 2 Immune Peer summaries inside
-// OpenCode's session sidebar (`sidebar.content`) and shows toast notifications
-// when the server plugin updates either snapshot.
+// Renders Basalt Session, Workspace Memory, Immune Peer, and Peer Conflict UI
+// across OpenCode's TUI surfaces:
+//   - `sidebar.content`: compact themed overview
+//   - `prompt.footer.status`: always-visible 1-line live status pill
+//   - `session.composer.top`: dismissible urgent alert banner
+//   - `session.panel`: tabbed, keyboard-navigable "Basalt Inspector"
+//   - `keymap.layer` + `ui.dialog`: /basalt, /memories, /immune, /checkpoints
+//   - `attention.notify`: blurred OS alert + sound on new failures/high findings
 //
 // Self-contained single file (type-only `@opencode/plugin/tui` + Node built-ins)
 // so `plugin-agent-opencode` can embed it directly via `include_str!`.
@@ -18,6 +23,11 @@ export type TuiMemoryRecord = {
   headline: string
   importance: number
   paths: string[]
+  body?: string
+  tags?: string[]
+  updatedAt?: string | number
+  confidence?: number
+  symbols?: string[]
 }
 
 export type TuiMemoryToast = {
@@ -51,6 +61,8 @@ export type TuiImmuneSnapshot = {
   updatedAt: number
   enabled: boolean
   status: "idle" | "clean" | "findings"
+  checkedAt?: number
+  summary?: string
   findings: TuiImmuneFinding[]
   stats: {
     total: number
@@ -75,6 +87,19 @@ export type TuiSessionPeer = {
   status: string
 }
 
+export type TuiSessionCheckpoint = {
+  id: string
+  label?: string
+  createdAt?: string | number
+}
+
+export type TuiSessionConflictDetail = {
+  path: string
+  peers?: string[]
+  symbol?: string
+  summary?: string
+}
+
 export type TuiSessionSnapshot = {
   updatedAt: number
   staged: {
@@ -89,16 +114,355 @@ export type TuiSessionSnapshot = {
     tool?: string
     errorCount: number
     summary?: string
+    errorLines?: string[]
   }
   checkpoints: {
     count: number
     latestLabel?: string
+    items?: TuiSessionCheckpoint[]
   }
   peers: {
     active: TuiSessionPeer[]
     conflicts: number
+    conflictDetails?: TuiSessionConflictDetail[]
   }
   toast?: TuiMemoryToast
+}
+
+export type TuiPalette = {
+  primary: string
+  secondary: string
+  accent: string
+  success: string
+  warning: string
+  error: string
+  info: string
+  text: string
+  textMuted: string
+  background: string
+  backgroundPanel: string
+  border: string
+  borderActive: string
+  diffAdded: string
+  diffRemoved: string
+}
+
+export type PanelTab = "session" | "memory" | "immune" | "peers"
+export type MemoryFilter = "all" | "stale" | "staged"
+
+export type BasaltUiState = {
+  panelTab: PanelTab
+  selectedIndex: number
+  memoryFilter: MemoryFilter
+  dismissedAlertAt: number
+}
+
+export type UrgentAlert = {
+  key: string
+  severity: "error" | "warning"
+  title: string
+  message: string
+  timestamp: number
+  targetTab: PanelTab
+}
+
+export type InspectorItem =
+  | { kind: "staged"; file: TuiSessionStagedFile }
+  | { kind: "checkpoint"; checkpoint: TuiSessionCheckpoint }
+  | { kind: "memory"; record: TuiMemoryRecord }
+  | { kind: "immune"; finding: TuiImmuneFinding }
+  | { kind: "peer"; peer: TuiSessionPeer }
+  | { kind: "conflict"; detail: TuiSessionConflictDetail }
+
+const DARK_PALETTE: TuiPalette = {
+  primary: "#fab283",
+  secondary: "#5c9cf5",
+  accent: "#9d7cd8",
+  success: "#7fd88f",
+  warning: "#f5a742",
+  error: "#e06c75",
+  info: "#56b6c2",
+  text: "#eeeeee",
+  textMuted: "#8a8a99",
+  background: "#0a0a0a",
+  backgroundPanel: "#141418",
+  border: "#2a2a35",
+  borderActive: "#fab283",
+  diffAdded: "#7fd88f",
+  diffRemoved: "#e06c75",
+}
+
+const LIGHT_PALETTE: TuiPalette = {
+  primary: "#b85c22",
+  secondary: "#2b6cb0",
+  accent: "#6b46c1",
+  success: "#2f855a",
+  warning: "#b7791f",
+  error: "#c53030",
+  info: "#0987a0",
+  text: "#1a202c",
+  textMuted: "#64748b",
+  background: "#ffffff",
+  backgroundPanel: "#f4f5f7",
+  border: "#cbd5e1",
+  borderActive: "#b85c22",
+  diffAdded: "#2f855a",
+  diffRemoved: "#c53030",
+}
+
+const PANEL_TABS: readonly PanelTab[] = ["session", "memory", "immune", "peers"]
+const MEMORY_FILTERS: readonly MemoryFilter[] = ["all", "stale", "staged"]
+
+function extractColorString(value: unknown, mode: "dark" | "light"): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>
+    const direct = obj.hex ?? obj.value ?? obj.color
+    if (typeof direct === "string" && direct.trim()) {
+      return direct.trim()
+    }
+    const themed = mode === "light" ? obj.light : obj.dark
+    if (typeof themed === "string" && themed.trim()) {
+      return themed.trim()
+    }
+  }
+  return undefined
+}
+
+function pickThemeColor(
+  themeObj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+  fallback: string,
+  mode: "dark" | "light",
+): string {
+  if (!themeObj) return fallback
+  for (const key of keys) {
+    const resolved = extractColorString(themeObj[key], mode)
+    if (resolved) return resolved
+  }
+  return fallback
+}
+
+/**
+ * Defensively resolve UI colors from OpenCode's `ResolvedTheme` with clean
+ * dark/light fallbacks so partial or unexpected theme objects never crash rendering.
+ */
+export function resolvePalette(theme?: unknown, themeMode?: "dark" | "light"): TuiPalette {
+  const mode: "dark" | "light" = themeMode === "light" ? "light" : "dark"
+  const base = mode === "light" ? LIGHT_PALETTE : DARK_PALETTE
+  const obj =
+    theme && typeof theme === "object" && !Array.isArray(theme)
+      ? (theme as Record<string, unknown>)
+      : undefined
+  const nested =
+    obj?.theme && typeof obj.theme === "object" && !Array.isArray(obj.theme)
+      ? (obj.theme as Record<string, unknown>)
+      : obj
+
+  return {
+    primary: pickThemeColor(nested, ["primary"], base.primary, mode),
+    secondary: pickThemeColor(nested, ["secondary", "blue"], base.secondary, mode),
+    accent: pickThemeColor(nested, ["accent", "purple"], base.accent, mode),
+    success: pickThemeColor(nested, ["success", "green"], base.success, mode),
+    warning: pickThemeColor(nested, ["warning", "yellow"], base.warning, mode),
+    error: pickThemeColor(nested, ["error", "red"], base.error, mode),
+    info: pickThemeColor(nested, ["info", "cyan"], base.info, mode),
+    text: pickThemeColor(nested, ["text", "foreground"], base.text, mode),
+    textMuted: pickThemeColor(nested, ["textMuted", "textDim", "muted"], base.textMuted, mode),
+    background: pickThemeColor(nested, ["background", "bg"], base.background, mode),
+    backgroundPanel: pickThemeColor(
+      nested,
+      ["backgroundPanel", "backgroundElement", "surface"],
+      base.backgroundPanel,
+      mode,
+    ),
+    border: pickThemeColor(nested, ["border", "borderSubtle"], base.border, mode),
+    borderActive: pickThemeColor(
+      nested,
+      ["borderActive", "primary", "border"],
+      base.borderActive,
+      mode,
+    ),
+    diffAdded: pickThemeColor(nested, ["diffAdded", "success", "green"], base.diffAdded, mode),
+    diffRemoved: pickThemeColor(nested, ["diffRemoved", "error", "red"], base.diffRemoved, mode),
+  }
+}
+
+/** Single-line ellipsis truncation for sidebar and table labels. */
+export function truncateText(text: string, maxLen: number): string {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim()
+  if (maxLen <= 0) return ""
+  if (clean.length <= maxLen) return clean
+  if (maxLen === 1) return "…"
+  return `${clean.slice(0, maxLen - 1)}…`
+}
+
+/** Middle-left path truncation that preserves the trailing filename segments. */
+export function truncatePath(filePath: string, maxLen: number): string {
+  const clean = String(filePath ?? "").replaceAll("\\", "/").trim()
+  if (maxLen <= 0) return ""
+  if (clean.length <= maxLen) return clean
+  if (maxLen <= 2) return clean.slice(-maxLen)
+  const parts = clean.split("/").filter(Boolean)
+  const tail = parts[parts.length - 1] ?? clean
+  if (tail.length + 2 <= maxLen) {
+    let acc = tail
+    for (let i = parts.length - 2; i >= 1; i--) {
+      const candidate = `${parts[i]}/${acc}`
+      if (candidate.length + 2 > maxLen) break
+      acc = candidate
+    }
+    return `…/${acc}`
+  }
+  return `…${tail.slice(-(maxLen - 1))}`
+}
+
+export function sortImmuneFindings(
+  findings: readonly TuiImmuneFinding[],
+): TuiImmuneFinding[] {
+  const rank = (s: TuiImmuneFinding["severity"]): number =>
+    s === "high" ? 0 : s === "medium" ? 1 : 2
+  return [...findings].sort((a, b) => rank(a.severity) - rank(b.severity))
+}
+
+export function sortMemoryRecords(
+  records: readonly TuiMemoryRecord[],
+): TuiMemoryRecord[] {
+  return [...records].sort((a, b) => {
+    const aStale = a.status?.toLowerCase() === "stale" ? 0 : 1
+    const bStale = b.status?.toLowerCase() === "stale" ? 0 : 1
+    if (aStale !== bStale) return aStale - bStale
+    return (b.importance ?? 0) - (a.importance ?? 0)
+  })
+}
+
+export function filterMemoryRecords(
+  records: readonly TuiMemoryRecord[],
+  filter: MemoryFilter,
+): TuiMemoryRecord[] {
+  const sorted = sortMemoryRecords(records)
+  if (filter === "stale") {
+    return sorted.filter((r) => r.status?.toLowerCase() === "stale")
+  }
+  if (filter === "staged") {
+    return sorted.filter((r) => {
+      const st = r.status?.toLowerCase()
+      return st === "candidate" || st === "staged"
+    })
+  }
+  return sorted
+}
+
+/**
+ * Determine whether the `session.composer.top` alert banner should display.
+ * Priority: high Immune findings > failed idle/verify check > peer/staged conflicts.
+ * Suppressed if `timestamp <= dismissedAlertAt`.
+ */
+export function computeUrgentAlert(
+  session: TuiSessionSnapshot,
+  immune: TuiImmuneSnapshot,
+  dismissedAlertAt: number,
+): UrgentAlert | undefined {
+  if (immune.stats.high > 0 && immune.updatedAt > dismissedAlertAt) {
+    const firstHigh =
+      sortImmuneFindings(immune.findings).find((f) => f.severity === "high") ?? immune.findings[0]
+    const detail = firstHigh
+      ? `${firstHigh.filePath}: ${firstHigh.summary}`
+      : `${immune.stats.high} high-severity finding(s)`
+    return {
+      key: `immune:${immune.updatedAt}`,
+      severity: "error",
+      title: `Immune: ${immune.stats.high} high finding${immune.stats.high === 1 ? "" : "s"}`,
+      message: detail,
+      timestamp: immune.updatedAt,
+      targetTab: "immune",
+    }
+  }
+
+  if (session.verify.status === "failed" && session.updatedAt > dismissedAlertAt) {
+    const tool = session.verify.tool ?? "check"
+    const count = session.verify.errorCount || 1
+    return {
+      key: `verify:${session.updatedAt}`,
+      severity: "error",
+      title: `${tool} failed (${count} error${count === 1 ? "" : "s"})`,
+      message: session.verify.summary ?? `${tool} reported errors`,
+      timestamp: session.updatedAt,
+      targetTab: "session",
+    }
+  }
+
+  const totalConflicts = session.peers.conflicts || session.staged.conflicts
+  if (totalConflicts > 0 && session.updatedAt > dismissedAlertAt) {
+    const firstPath =
+      session.peers.conflictDetails?.[0]?.path ??
+      session.staged.files.find((f) => f.conflict)?.path
+    return {
+      key: `conflict:${session.updatedAt}`,
+      severity: "warning",
+      title: `Peer conflict (${totalConflicts})`,
+      message: firstPath
+        ? `${firstPath} overlaps with another peer`
+        : `${totalConflicts} overlapping edit(s) detected`,
+      timestamp: session.updatedAt,
+      targetTab: "peers",
+    }
+  }
+
+  return undefined
+}
+
+export function getPanelItems(
+  tab: PanelTab,
+  session: TuiSessionSnapshot,
+  memory: TuiMemorySnapshot,
+  immune: TuiImmuneSnapshot,
+  memoryFilter: MemoryFilter,
+): InspectorItem[] {
+  if (tab === "session") {
+    const files: InspectorItem[] = session.staged.files.map((file) => ({ kind: "staged", file }))
+    const checkpoints: InspectorItem[] = (session.checkpoints.items ?? []).map((checkpoint) => ({
+      kind: "checkpoint",
+      checkpoint,
+    }))
+    return [...files, ...checkpoints]
+  }
+  if (tab === "memory") {
+    return filterMemoryRecords(memory.records, memoryFilter).map((record) => ({
+      kind: "memory",
+      record,
+    }))
+  }
+  if (tab === "immune") {
+    return sortImmuneFindings(immune.findings).map((finding) => ({ kind: "immune", finding }))
+  }
+  const peers: InspectorItem[] = session.peers.active.map((peer) => ({ kind: "peer", peer }))
+  const conflicts: InspectorItem[] = (session.peers.conflictDetails ?? []).map((detail) => ({
+    kind: "conflict",
+    detail,
+  }))
+  return [...peers, ...conflicts]
+}
+
+export function parsePanelTabArg(arg?: string): PanelTab | undefined {
+  const norm = (arg ?? "").trim().toLowerCase()
+  if (!norm) return undefined
+  if (norm === "session" || norm === "diff" || norm === "check" || norm === "verify" || norm === "checkpoints" || norm === "ckpt") {
+    return "session"
+  }
+  if (norm === "memory" || norm === "memories" || norm === "mem") {
+    return "memory"
+  }
+  if (norm === "immune" || norm === "findings" || norm === "redteam") {
+    return "immune"
+  }
+  if (norm === "peers" || norm === "peer" || norm === "conflicts") {
+    return "peers"
+  }
+  return undefined
 }
 
 export function defaultTuiMemoryStatePath(): string {
@@ -120,11 +484,28 @@ export function readMemorySnapshot(filePath: string): TuiMemorySnapshot | undefi
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.records)) {
       return undefined
     }
+    const records: TuiMemoryRecord[] = parsed.records
+      .filter((r) => r && typeof r === "object")
+      .map((r) => ({
+        id: String(r.id ?? ""),
+        kind: String(r.kind ?? "unknown"),
+        status: String(r.status ?? "active"),
+        headline: String(r.headline ?? r.id ?? ""),
+        importance: typeof r.importance === "number" ? r.importance : 0.5,
+        paths: Array.isArray(r.paths) ? r.paths.map((p) => String(p)) : [],
+        ...(typeof r.body === "string" && r.body ? { body: r.body } : {}),
+        ...(Array.isArray(r.tags) ? { tags: r.tags.map((t) => String(t)) } : {}),
+        ...(typeof r.updatedAt === "string" || typeof r.updatedAt === "number"
+          ? { updatedAt: r.updatedAt }
+          : {}),
+        ...(typeof r.confidence === "number" ? { confidence: r.confidence } : {}),
+        ...(Array.isArray(r.symbols) ? { symbols: r.symbols.map((s) => String(s)) } : {}),
+      }))
     return {
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
-      records: parsed.records,
+      records,
       stats: {
-        total: parsed.stats?.total ?? parsed.records.length,
+        total: parsed.stats?.total ?? records.length,
         stale: parsed.stats?.stale ?? 0,
         pending: parsed.stats?.pending ?? 0,
       },
@@ -144,13 +525,31 @@ export function readImmuneSnapshot(filePath: string): TuiImmuneSnapshot | undefi
     }
     const status =
       parsed.status === "clean" || parsed.status === "findings" ? parsed.status : "idle"
+    const findings: TuiImmuneFinding[] = parsed.findings
+      .filter((f) => f && typeof f === "object")
+      .map((f, idx) => ({
+        id: String(f.id ?? `immune-${idx + 1}`),
+        severity:
+          f.severity === "high" || f.severity === "medium" || f.severity === "low"
+            ? f.severity
+            : "medium",
+        filePath: String(f.filePath ?? "workspace"),
+        ...(typeof f.symbol === "string" && f.symbol ? { symbol: f.symbol } : {}),
+        summary: String(f.summary ?? ""),
+        ...(typeof f.counterexample === "string" && f.counterexample
+          ? { counterexample: f.counterexample }
+          : {}),
+        source: f.source === "deterministic" ? "deterministic" : "red_team",
+      }))
     return {
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
       enabled: Boolean(parsed.enabled),
       status,
-      findings: parsed.findings,
+      ...(typeof parsed.checkedAt === "number" ? { checkedAt: parsed.checkedAt } : {}),
+      ...(typeof parsed.summary === "string" ? { summary: parsed.summary } : {}),
+      findings,
       stats: {
-        total: parsed.stats?.total ?? parsed.findings.length,
+        total: parsed.stats?.total ?? findings.length,
         high: parsed.stats?.high ?? 0,
         medium: parsed.stats?.medium ?? 0,
         low: parsed.stats?.low ?? 0,
@@ -175,6 +574,31 @@ export function readSessionSnapshot(filePath: string): TuiSessionSnapshot | unde
         : "idle"
     const files = Array.isArray(parsed.staged.files) ? parsed.staged.files : []
     const activePeers = Array.isArray(parsed.peers?.active) ? parsed.peers.active : []
+    const errorLines = Array.isArray(parsed.verify?.errorLines)
+      ? parsed.verify.errorLines.map((l) => String(l)).filter(Boolean)
+      : undefined
+    const checkpointItems = Array.isArray(parsed.checkpoints?.items)
+      ? parsed.checkpoints.items
+          .filter((c) => c && typeof c === "object")
+          .map((c, idx) => ({
+            id: String(c.id ?? idx + 1),
+            ...(typeof c.label === "string" && c.label ? { label: c.label } : {}),
+            ...(typeof c.createdAt === "string" || typeof c.createdAt === "number"
+              ? { createdAt: c.createdAt }
+              : {}),
+          }))
+      : undefined
+    const conflictDetails = Array.isArray(parsed.peers?.conflictDetails)
+      ? parsed.peers.conflictDetails
+          .filter((d) => d && typeof d === "object" && typeof d.path === "string")
+          .map((d) => ({
+            path: String(d.path),
+            ...(Array.isArray(d.peers) ? { peers: d.peers.map((p) => String(p)) } : {}),
+            ...(typeof d.symbol === "string" && d.symbol ? { symbol: d.symbol } : {}),
+            ...(typeof d.summary === "string" && d.summary ? { summary: d.summary } : {}),
+          }))
+      : undefined
+
     return {
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
       staged: {
@@ -189,16 +613,19 @@ export function readSessionSnapshot(filePath: string): TuiSessionSnapshot | unde
         ...(typeof parsed.verify?.tool === "string" ? { tool: parsed.verify.tool } : {}),
         errorCount: typeof parsed.verify?.errorCount === "number" ? parsed.verify.errorCount : 0,
         ...(typeof parsed.verify?.summary === "string" ? { summary: parsed.verify.summary } : {}),
+        ...(errorLines && errorLines.length > 0 ? { errorLines } : {}),
       },
       checkpoints: {
         count: typeof parsed.checkpoints?.count === "number" ? parsed.checkpoints.count : 0,
         ...(typeof parsed.checkpoints?.latestLabel === "string"
           ? { latestLabel: parsed.checkpoints.latestLabel }
           : {}),
+        ...(checkpointItems && checkpointItems.length > 0 ? { items: checkpointItems } : {}),
       },
       peers: {
         active: activePeers,
         conflicts: typeof parsed.peers?.conflicts === "number" ? parsed.peers.conflicts : 0,
+        ...(conflictDetails && conflictDetails.length > 0 ? { conflictDetails } : {}),
       },
       toast: parsed.toast,
     }
@@ -256,10 +683,43 @@ export function createTuiSetup(
       },
     )
 
+    const [uiStore, setUiStore] = ctx.storage.memory<BasaltUiState>("basalt-ui", {
+      initial: {
+        panelTab: "session",
+        selectedIndex: 0,
+        memoryFilter: "all",
+        dismissedAlertAt: 0,
+      },
+    })
+
     let lastMemoryToastAt = 0
     let lastImmuneToastAt = 0
     let lastSessionToastAt = 0
+    let lastNotifiedImmuneAt = 0
+    let lastNotifiedVerifyAt = 0
     let debounceTimer: ReturnType<typeof setTimeout> | undefined
+    let activePanelControls:
+      | { focused: boolean; close: () => void; toggleFullscreen: () => void }
+      | undefined
+
+    const getPalette = (): TuiPalette =>
+      resolvePalette((ctx as { theme?: unknown }).theme, (ctx as { themeMode?: "dark" | "light" }).themeMode)
+
+    const notifyBlurred = (title: string, message: string) => {
+      try {
+        const maybe = ctx.attention?.notify?.({
+          title,
+          message: truncateText(message, 140),
+          notification: { when: "blurred" },
+          sound: { name: "error", when: "blurred" },
+        })
+        if (maybe && typeof (maybe as Promise<unknown>).catch === "function") {
+          ;(maybe as Promise<unknown>).catch(() => {})
+        }
+      } catch {
+        // Non-fatal: attention API optional or renderer unavailable.
+      }
+    }
 
     const maybeShowToast = (
       next: { updatedAt: number; toast?: TuiMemoryToast },
@@ -277,7 +737,7 @@ export function createTuiSetup(
       return lastSeen
     }
 
-    const syncFromDisk = (emitToast: boolean) => {
+    const syncFromDisk = (emitNotifications: boolean) => {
       const next = readMemorySnapshot(statePath)
       if (next) {
         setStore((draft) => {
@@ -286,8 +746,10 @@ export function createTuiSetup(
           draft.stats = next.stats
           draft.toast = next.toast
         })
-        if (emitToast) {
+        if (emitNotifications) {
           lastMemoryToastAt = maybeShowToast(next, lastMemoryToastAt)
+        } else if (next.toast) {
+          lastMemoryToastAt = Math.max(lastMemoryToastAt, next.updatedAt)
         }
       }
 
@@ -297,12 +759,31 @@ export function createTuiSetup(
           draft.updatedAt = nextImmune.updatedAt
           draft.enabled = nextImmune.enabled
           draft.status = nextImmune.status
+          draft.checkedAt = nextImmune.checkedAt
+          draft.summary = nextImmune.summary
           draft.findings = nextImmune.findings
           draft.stats = nextImmune.stats
           draft.toast = nextImmune.toast
         })
-        if (emitToast) {
+        if (emitNotifications) {
           lastImmuneToastAt = maybeShowToast(nextImmune, lastImmuneToastAt)
+          if (nextImmune.updatedAt > lastNotifiedImmuneAt && nextImmune.stats.high > 0) {
+            lastNotifiedImmuneAt = nextImmune.updatedAt
+            const top = sortImmuneFindings(nextImmune.findings)[0]
+            notifyBlurred(
+              "Basalt Immune",
+              top
+                ? `${nextImmune.stats.high} high finding(s): ${top.filePath} — ${top.summary}`
+                : `${nextImmune.stats.high} high-severity finding(s) detected`,
+            )
+          } else {
+            lastNotifiedImmuneAt = Math.max(lastNotifiedImmuneAt, nextImmune.updatedAt)
+          }
+        } else {
+          lastNotifiedImmuneAt = Math.max(lastNotifiedImmuneAt, nextImmune.updatedAt)
+          if (nextImmune.toast) {
+            lastImmuneToastAt = Math.max(lastImmuneToastAt, nextImmune.updatedAt)
+          }
         }
       }
 
@@ -316,14 +797,316 @@ export function createTuiSetup(
           draft.peers = nextSession.peers
           draft.toast = nextSession.toast
         })
-        if (emitToast) {
+        if (emitNotifications) {
           lastSessionToastAt = maybeShowToast(nextSession, lastSessionToastAt)
+          if (
+            nextSession.updatedAt > lastNotifiedVerifyAt &&
+            nextSession.verify.status === "failed"
+          ) {
+            lastNotifiedVerifyAt = nextSession.updatedAt
+            const tool = nextSession.verify.tool ?? "check"
+            notifyBlurred(
+              `Basalt ${tool} failed`,
+              nextSession.verify.summary ?? `${nextSession.verify.errorCount || 1} error(s)`,
+            )
+          } else {
+            lastNotifiedVerifyAt = Math.max(lastNotifiedVerifyAt, nextSession.updatedAt)
+          }
+        } else {
+          lastNotifiedVerifyAt = Math.max(lastNotifiedVerifyAt, nextSession.updatedAt)
+          if (nextSession.toast) {
+            lastSessionToastAt = Math.max(lastSessionToastAt, nextSession.updatedAt)
+          }
         }
       }
     }
 
-    // Load initial snapshots silently (no toast on startup).
+    // Load initial snapshots silently (no toast or blurred sound on startup).
     syncFromDisk(false)
+
+    const setPanelTab = (tab: PanelTab) => {
+      setUiStore((draft) => {
+        draft.panelTab = tab
+        draft.selectedIndex = 0
+      })
+    }
+
+    const openInspectorTab = (tab?: PanelTab) => {
+      syncFromDisk(false)
+      if (tab) {
+        setPanelTab(tab)
+      }
+      ctx.ui.panel?.open?.("basalt")
+    }
+
+    const showDetailModal = (title: string, lines: Array<{ label: string; value: string; tone?: keyof TuiPalette }>) => {
+      const palette = getPalette()
+      if (ctx.ui.dialog?.show) {
+        ctx.ui.dialog.set?.({ size: "large" })
+        ctx.ui.dialog.show(() => (
+          <box flexDirection="column" padding={1} gap={1} backgroundColor={palette.backgroundPanel}>
+            <text fg={palette.primary}>{title}</text>
+            {lines.map((row) => (
+              <box flexDirection="column">
+                <text fg={palette.textMuted}>{row.label}</text>
+                <text fg={row.tone ? palette[row.tone] : palette.text}>{row.value}</text>
+              </box>
+            ))}
+          </box>
+        ))
+        return
+      }
+      if (ctx.ui.dialog?.alert) {
+        const message = lines.map((l) => `${l.label}: ${l.value}`).join("\n\n")
+        void ctx.ui.dialog.alert({ title, message })
+        return
+      }
+      ctx.ui.toast.show({
+        title,
+        message: truncateText(lines.map((l) => l.value).join(" · "), 120),
+        variant: "info",
+      })
+    }
+
+    const openMemoriesDialog = async () => {
+      syncFromDisk(false)
+      const select = ctx.ui.dialog?.select
+      if (!select) {
+        openInspectorTab("memory")
+        return
+      }
+      const sorted = sortMemoryRecords(store.records)
+      const options =
+        sorted.length > 0
+          ? sorted.map((rec) => {
+              const badge = rec.status === "stale" ? "[STALE] " : rec.status === "candidate" ? "[STAGED] " : ""
+              const pct = `${Math.round((rec.importance ?? 0) * 100)}%`
+              return {
+                title: `${badge}${rec.headline}`,
+                value: rec.id,
+                category: rec.kind,
+                description:
+                  rec.paths.length > 0
+                    ? `importance ${pct} · ${rec.paths.slice(0, 3).join(", ")}`
+                    : `importance ${pct}`,
+                footer: rec.status,
+              }
+            })
+          : [
+              {
+                title: "No workspace memories recorded yet",
+                value: "__empty__",
+                description: "Memories populate automatically on idle or via memory_write",
+                disabled: true,
+              },
+            ]
+
+      const picked = await select<string>({
+        title: `Basalt Memories (${store.stats.total} total, ${store.stats.stale} stale)`,
+        placeholder: "Search memories by headline, kind, or path...",
+        options,
+        actions: [
+          {
+            bind: "ctrl+o",
+            title: "Open Panel",
+            selection: "none",
+            onTrigger: () => {
+              ctx.ui.dialog?.clear?.()
+              openInspectorTab("memory")
+            },
+          },
+        ],
+      })
+      if (!picked || picked === "__empty__") return
+      const rec = sorted.find((r) => r.id === picked)
+      if (!rec) return
+      const details: Array<{ label: string; value: string; tone?: keyof TuiPalette }> = [
+        { label: "Headline", value: rec.headline, tone: "text" },
+        {
+          label: "Kind & Status",
+          value: `${rec.kind} · ${rec.status} · importance ${Math.round((rec.importance ?? 0) * 100)}%` +
+            (rec.confidence !== undefined ? ` · confidence ${Math.round(rec.confidence * 100)}%` : ""),
+          tone: rec.status === "stale" ? "warning" : "info",
+        },
+      ]
+      if (rec.body) {
+        details.push({ label: "Details", value: rec.body })
+      }
+      if (rec.paths.length > 0) {
+        details.push({ label: "Paths", value: rec.paths.join("\n"), tone: "secondary" })
+      }
+      if (rec.symbols && rec.symbols.length > 0) {
+        details.push({ label: "Symbols", value: rec.symbols.join(", "), tone: "accent" })
+      }
+      if (rec.tags && rec.tags.length > 0) {
+        details.push({ label: "Tags", value: rec.tags.join(", ") })
+      }
+      showDetailModal(`Memory: ${rec.kind}`, details)
+    }
+
+    const openImmuneDialog = async () => {
+      syncFromDisk(false)
+      const select = ctx.ui.dialog?.select
+      if (!select) {
+        openInspectorTab("immune")
+        return
+      }
+      const sorted = sortImmuneFindings(immuneStore.findings)
+      const options =
+        sorted.length > 0
+          ? sorted.map((f) => ({
+              title: `[${f.severity.toUpperCase()}] ${f.filePath}`,
+              value: f.id,
+              category: f.severity,
+              description: f.summary,
+              footer: f.symbol ?? f.source,
+            }))
+          : [
+              {
+                title: immuneStore.enabled
+                  ? `Immune Peer (${immuneStore.status}) — no findings`
+                  : "Immune Peer is disabled (enable with BASALT_IMMUNE_PEER=1)",
+                value: "__empty__",
+                disabled: true,
+              },
+            ]
+
+      const picked = await select<string>({
+        title: `Basalt Immune (${immuneStore.stats.total} findings, ${immuneStore.stats.high} high)`,
+        placeholder: "Search findings by file, symbol, or summary...",
+        options,
+        actions: [
+          {
+            bind: "ctrl+o",
+            title: "Open Panel",
+            selection: "none",
+            onTrigger: () => {
+              ctx.ui.dialog?.clear?.()
+              openInspectorTab("immune")
+            },
+          },
+        ],
+      })
+      if (!picked || picked === "__empty__") return
+      const finding = sorted.find((f) => f.id === picked)
+      if (!finding) return
+      const details: Array<{ label: string; value: string; tone?: keyof TuiPalette }> = [
+        {
+          label: "Severity & Source",
+          value: `${finding.severity.toUpperCase()} (${finding.source})`,
+          tone: finding.severity === "high" ? "error" : finding.severity === "medium" ? "warning" : "info",
+        },
+        {
+          label: "Location",
+          value: finding.symbol ? `${finding.filePath} :: ${finding.symbol}` : finding.filePath,
+          tone: "secondary",
+        },
+        { label: "Summary", value: finding.summary },
+      ]
+      if (finding.counterexample) {
+        details.push({ label: "Counterexample", value: finding.counterexample, tone: "warning" })
+      }
+      showDetailModal(`Immune Finding (${finding.severity.toUpperCase()})`, details)
+    }
+
+    const openCheckpointsDialog = async () => {
+      syncFromDisk(false)
+      const select = ctx.ui.dialog?.select
+      if (!select) {
+        openInspectorTab("session")
+        return
+      }
+      const items: readonly TuiSessionCheckpoint[] = sessionStore.checkpoints.items ?? []
+      const stagedFiles: readonly TuiSessionStagedFile[] = sessionStore.staged.files ?? []
+      const options: Array<{
+        title: string
+        value: string
+        category?: string
+        description?: string
+        footer?: string
+        disabled?: boolean
+      }> = []
+
+      for (const ckpt of items) {
+        options.push({
+          title: ckpt.label ? `${ckpt.label} (#${ckpt.id})` : `Checkpoint #${ckpt.id}`,
+          value: `ckpt:${ckpt.id}`,
+          category: "Checkpoints",
+          description: ckpt.createdAt ? `created ${String(ckpt.createdAt)}` : "Basalt workspace snapshot",
+        })
+      }
+      if (items.length === 0 && sessionStore.checkpoints.count > 0) {
+        options.push({
+          title: sessionStore.checkpoints.latestLabel
+            ? `${sessionStore.checkpoints.latestLabel} (${sessionStore.checkpoints.count} total)`
+            : `${sessionStore.checkpoints.count} checkpoint(s)`,
+          value: "ckpt:latest",
+          category: "Checkpoints",
+          description: "Latest checkpoint summary",
+        })
+      }
+      for (const file of stagedFiles) {
+        const tag = file.kind === "created" ? "A" : file.kind === "deleted" ? "D" : "M"
+        options.push({
+          title: `[${tag}] ${file.path}`,
+          value: `file:${file.path}`,
+          category: "Staged Files",
+          description: `+${file.additions}/-${file.deletions}${file.conflict ? " · CONFLICT" : ""}`,
+          footer: file.kind,
+        })
+      }
+      if (options.length === 0) {
+        options.push({
+          title: "No checkpoints or staged files yet",
+          value: "__empty__",
+          disabled: true,
+        })
+      }
+
+      const picked = await select<string>({
+        title: `Basalt Checkpoints (${sessionStore.checkpoints.count}) & Staged (${sessionStore.staged.count})`,
+        placeholder: "Search checkpoints or staged files...",
+        options,
+        actions: [
+          {
+            bind: "ctrl+o",
+            title: "Open Panel",
+            selection: "none",
+            onTrigger: () => {
+              ctx.ui.dialog?.clear?.()
+              openInspectorTab("session")
+            },
+          },
+        ],
+      })
+      if (!picked || picked === "__empty__") return
+      if (picked.startsWith("ckpt:")) {
+        const id = picked.slice("ckpt:".length)
+        const ckpt = items.find((c) => c.id === id)
+        showDetailModal("Basalt Checkpoint", [
+          { label: "ID", value: ckpt?.id ?? id, tone: "primary" },
+          { label: "Label", value: ckpt?.label ?? sessionStore.checkpoints.latestLabel ?? "(unlabeled)" },
+          ...(ckpt?.createdAt !== undefined
+            ? [{ label: "Created", value: String(ckpt.createdAt), tone: "textMuted" as const }]
+            : []),
+        ])
+        return
+      }
+      if (picked.startsWith("file:")) {
+        const path = picked.slice("file:".length)
+        const file = stagedFiles.find((f) => f.path === path)
+        if (!file) return
+        showDetailModal("Staged File", [
+          { label: "Path", value: file.path, tone: "secondary" },
+          {
+            label: "Diff",
+            value: `${file.kind} · +${file.additions} / -${file.deletions}` +
+              (file.conflict ? " · CONFLICT" : ""),
+            tone: file.conflict ? "error" : "success",
+          },
+        ])
+      }
+    }
 
     // Watch sibling directory for memory/immune/session state JSON updates.
     let watcher: FSWatcher | undefined
@@ -352,88 +1135,936 @@ export function createTuiSetup(
       }
     })
 
-    const unslot = ctx.ui.slot({
+    // Global keymap + slash commands + command palette entries.
+    if (ctx.keymap?.layer) {
+      ctx.keymap.layer(() => ({
+        mode: "global",
+        priority: 10,
+        commands: [
+          {
+            id: "basalt.panel.toggle",
+            title: "Toggle Basalt Inspector",
+            description: "Open or close the Basalt Inspector panel (session, memory, immune, peers)",
+            group: "Basalt",
+            palette: true,
+            bind: "ctrl+x b",
+            suggested: true,
+            slash: { name: "basalt", arguments: true },
+            run: (input) => {
+              const requestedTab = parsePanelTabArg(input)
+              if (requestedTab) {
+                openInspectorTab(requestedTab)
+                return
+              }
+              const current = ctx.ui.panel?.current?.()
+              if (current?.name === "basalt") {
+                ctx.ui.panel?.close?.()
+              } else {
+                openInspectorTab()
+              }
+            },
+          },
+          {
+            id: "basalt.memories",
+            title: "Inspect Basalt Memories",
+            description: "Search workspace memories by kind, status, or path",
+            group: "Basalt",
+            palette: true,
+            slash: { name: "memories", aliases: ["mem"] },
+            run: () => openMemoriesDialog(),
+          },
+          {
+            id: "basalt.immune",
+            title: "Inspect Basalt Immune Findings",
+            description: "Browse Tier 2 Immune Peer findings and counterexamples",
+            group: "Basalt",
+            palette: true,
+            slash: { name: "immune" },
+            run: () => openImmuneDialog(),
+          },
+          {
+            id: "basalt.checkpoints",
+            title: "Inspect Basalt Checkpoints & Diff",
+            description: "Browse Basalt checkpoints and staged file diffs",
+            group: "Basalt",
+            palette: true,
+            slash: { name: "checkpoints", aliases: ["ckpt"] },
+            run: () => openCheckpointsDialog(),
+          },
+          {
+            id: "basalt.alert.dismiss",
+            title: "Dismiss Basalt Alert Banner",
+            description: "Hide the composer alert banner until a newer failure or finding arrives",
+            group: "Basalt",
+            palette: true,
+            enabled: () =>
+              Boolean(computeUrgentAlert(sessionStore, immuneStore, uiStore.dismissedAlertAt)),
+            run: () => {
+              const alert = computeUrgentAlert(sessionStore, immuneStore, uiStore.dismissedAlertAt)
+              if (!alert) return
+              setUiStore((draft) => {
+                draft.dismissedAlertAt = alert.timestamp
+              })
+            },
+          },
+        ],
+      }))
+
+      // Panel-scoped navigation layer active only while the Basalt Inspector is open & focused.
+      ctx.keymap.layer(() => ({
+        mode: "global",
+        priority: 40,
+        enabled: () =>
+          ctx.ui.panel?.current?.()?.name === "basalt" && Boolean(activePanelControls?.focused),
+        commands: [
+          {
+            id: "basalt.panel.tab.1",
+            title: "Basalt Panel: Session Tab",
+            group: "Basalt Inspector",
+            bind: "1",
+            run: () => setPanelTab("session"),
+          },
+          {
+            id: "basalt.panel.tab.2",
+            title: "Basalt Panel: Memory Tab",
+            group: "Basalt Inspector",
+            bind: "2",
+            run: () => setPanelTab("memory"),
+          },
+          {
+            id: "basalt.panel.tab.3",
+            title: "Basalt Panel: Immune Tab",
+            group: "Basalt Inspector",
+            bind: "3",
+            run: () => setPanelTab("immune"),
+          },
+          {
+            id: "basalt.panel.tab.4",
+            title: "Basalt Panel: Peers Tab",
+            group: "Basalt Inspector",
+            bind: "4",
+            run: () => setPanelTab("peers"),
+          },
+          {
+            id: "basalt.panel.tab.prev",
+            title: "Basalt Panel: Previous Tab",
+            group: "Basalt Inspector",
+            bind: "h",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const prev = PANEL_TABS[(idx - 1 + PANEL_TABS.length) % PANEL_TABS.length]
+              setPanelTab(prev)
+            },
+          },
+          {
+            id: "basalt.panel.tab.prev.arrow",
+            group: "Basalt Inspector",
+            bind: "left",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const prev = PANEL_TABS[(idx - 1 + PANEL_TABS.length) % PANEL_TABS.length]
+              setPanelTab(prev)
+            },
+          },
+          {
+            id: "basalt.panel.tab.prev.shifttab",
+            group: "Basalt Inspector",
+            bind: "shift+tab",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const prev = PANEL_TABS[(idx - 1 + PANEL_TABS.length) % PANEL_TABS.length]
+              setPanelTab(prev)
+            },
+          },
+          {
+            id: "basalt.panel.tab.next",
+            title: "Basalt Panel: Next Tab",
+            group: "Basalt Inspector",
+            bind: "l",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const next = PANEL_TABS[(idx + 1) % PANEL_TABS.length]
+              setPanelTab(next)
+            },
+          },
+          {
+            id: "basalt.panel.tab.next.arrow",
+            group: "Basalt Inspector",
+            bind: "right",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const next = PANEL_TABS[(idx + 1) % PANEL_TABS.length]
+              setPanelTab(next)
+            },
+          },
+          {
+            id: "basalt.panel.tab.next.tab",
+            group: "Basalt Inspector",
+            bind: "tab",
+            run: () => {
+              const idx = PANEL_TABS.indexOf(uiStore.panelTab)
+              const next = PANEL_TABS[(idx + 1) % PANEL_TABS.length]
+              setPanelTab(next)
+            },
+          },
+          {
+            id: "basalt.panel.select.next",
+            title: "Basalt Panel: Next Item",
+            group: "Basalt Inspector",
+            bind: "j",
+            run: () => {
+              const items = getPanelItems(
+                uiStore.panelTab,
+                sessionStore,
+                store,
+                immuneStore,
+                uiStore.memoryFilter,
+              )
+              if (items.length === 0) return
+              setUiStore((draft) => {
+                draft.selectedIndex = Math.min(items.length - 1, draft.selectedIndex + 1)
+              })
+            },
+          },
+          {
+            id: "basalt.panel.select.next.arrow",
+            group: "Basalt Inspector",
+            bind: "down",
+            run: () => {
+              const items = getPanelItems(
+                uiStore.panelTab,
+                sessionStore,
+                store,
+                immuneStore,
+                uiStore.memoryFilter,
+              )
+              if (items.length === 0) return
+              setUiStore((draft) => {
+                draft.selectedIndex = Math.min(items.length - 1, draft.selectedIndex + 1)
+              })
+            },
+          },
+          {
+            id: "basalt.panel.select.prev",
+            title: "Basalt Panel: Previous Item",
+            group: "Basalt Inspector",
+            bind: "k",
+            run: () => {
+              setUiStore((draft) => {
+                draft.selectedIndex = Math.max(0, draft.selectedIndex - 1)
+              })
+            },
+          },
+          {
+            id: "basalt.panel.select.prev.arrow",
+            group: "Basalt Inspector",
+            bind: "up",
+            run: () => {
+              setUiStore((draft) => {
+                draft.selectedIndex = Math.max(0, draft.selectedIndex - 1)
+              })
+            },
+          },
+          {
+            id: "basalt.panel.memory.filter",
+            title: "Basalt Panel: Cycle Memory Filter",
+            group: "Basalt Inspector",
+            bind: "m",
+            enabled: () => uiStore.panelTab === "memory",
+            run: () => {
+              const idx = MEMORY_FILTERS.indexOf(uiStore.memoryFilter)
+              const next = MEMORY_FILTERS[(idx + 1) % MEMORY_FILTERS.length]
+              setUiStore((draft) => {
+                draft.memoryFilter = next
+                draft.selectedIndex = 0
+              })
+            },
+          },
+          {
+            id: "basalt.panel.fullscreen",
+            title: "Basalt Panel: Toggle Fullscreen",
+            group: "Basalt Inspector",
+            bind: "f",
+            run: () => {
+              activePanelControls?.toggleFullscreen()
+            },
+          },
+          {
+            id: "basalt.panel.refresh",
+            title: "Basalt Panel: Refresh Snapshots",
+            group: "Basalt Inspector",
+            bind: "r",
+            run: () => {
+              syncFromDisk(false)
+              ctx.ui.toast.show({
+                title: "Basalt Inspector",
+                message: "Refreshed snapshots from disk",
+                variant: "info",
+                duration: 2000,
+              })
+            },
+          },
+          {
+            id: "basalt.panel.close.q",
+            title: "Basalt Panel: Close",
+            group: "Basalt Inspector",
+            bind: "q",
+            run: () => {
+              if (activePanelControls) activePanelControls.close()
+              else ctx.ui.panel?.close?.()
+            },
+          },
+          {
+            id: "basalt.panel.close.esc",
+            group: "Basalt Inspector",
+            bind: "escape",
+            run: () => {
+              if (activePanelControls) activePanelControls.close()
+              else ctx.ui.panel?.close?.()
+            },
+          },
+        ],
+      }))
+    }
+
+    // Slot 1: Themed sidebar overview (`sidebar.content`).
+    const unslotSidebar = ctx.ui.slot({
       append: "sidebar.content",
       render: () => {
+        const palette = getPalette()
         const showSession = sessionStore.updatedAt > 0
-        const sessionParts: string[] = []
-        if (sessionStore.staged.count > 0) {
-          sessionParts.push(
-            `${sessionStore.staged.count} staged +${sessionStore.staged.additions}/-${sessionStore.staged.deletions}`,
-          )
-        }
-        if (sessionStore.verify.status !== "idle") {
-          const toolLabel = sessionStore.verify.tool ?? "check"
-          const statusLabel = sessionStore.verify.status === "passed" ? "pass" : "fail"
-          sessionParts.push(`${toolLabel}: ${statusLabel}`)
-        }
-        if (sessionStore.checkpoints.count > 0) {
-          sessionParts.push(`${sessionStore.checkpoints.count} ckpt`)
-        }
-        const sessionHeader =
-          sessionParts.length > 0
-            ? `Basalt Session (${sessionParts.join(" | ")})`
-            : "Basalt Session (clean)"
+        const showImmune = immuneStore.enabled || immuneStore.findings.length > 0
+
+        const sessionDotColor =
+          sessionStore.verify.status === "failed"
+            ? palette.error
+            : sessionStore.peers.conflicts > 0 || sessionStore.staged.conflicts > 0
+              ? palette.warning
+              : sessionStore.verify.status === "passed" || sessionStore.staged.count > 0
+                ? palette.success
+                : palette.textMuted
+
+        const memDotColor =
+          store.stats.stale > 0
+            ? palette.warning
+            : store.stats.total > 0
+              ? palette.info
+              : palette.textMuted
+
+        const immuneSorted = sortImmuneFindings(immuneStore.findings)
+        const immuneDotColor =
+          immuneStore.stats.high > 0
+            ? palette.error
+            : immuneStore.stats.total > 0
+              ? palette.warning
+              : immuneStore.status === "clean"
+                ? palette.success
+                : palette.textMuted
+
         const visibleStaged = sessionStore.staged.files.slice(0, 5)
+        const hiddenStagedCount = Math.max(0, sessionStore.staged.count - visibleStaged.length)
         const visiblePeers = sessionStore.peers.active.slice(0, 3)
 
-        const visible = store.records.slice(0, 8)
-        const summary =
-          store.stats.total === 0
-            ? "Basalt Memory (empty)"
-            : `Basalt Memory (${store.stats.total} total` +
-              (store.stats.stale > 0 ? `, ${store.stats.stale} stale` : "") +
-              (store.stats.pending > 0 ? `, ${store.stats.pending} staged` : "") +
-              ")"
+        const sortedMemories = sortMemoryRecords(store.records)
+        const visibleMemories = sortedMemories.slice(0, 6)
+        const hiddenMemoryCount = Math.max(0, store.stats.total - visibleMemories.length)
 
-        const showImmune = immuneStore.enabled || immuneStore.findings.length > 0
-        const visibleFindings = immuneStore.findings.slice(0, 6)
-        const immuneSummary =
-          immuneStore.stats.total > 0
-            ? `Basalt Immune (${immuneStore.stats.total} finding${immuneStore.stats.total === 1 ? "" : "s"}` +
-              (immuneStore.stats.high > 0 ? `, ${immuneStore.stats.high} high` : "") +
-              ")"
-            : `Basalt Immune (${immuneStore.status})`
+        const visibleFindings = immuneSorted.slice(0, 5)
+        const hiddenFindingCount = Math.max(0, immuneSorted.length - visibleFindings.length)
 
         return (
-          <box flexDirection="column" paddingTop={1}>
+          <box flexDirection="column" paddingTop={1} gap={1}>
             {showSession ? (
-              <box flexDirection="column" paddingBottom={1}>
-                <text>{sessionHeader}</text>
+              <box flexDirection="column">
+                <box flexDirection="row" gap={1}>
+                  <text fg={sessionDotColor}>●</text>
+                  <text fg={palette.primary}>BASALT SESSION</text>
+                  {sessionStore.staged.count > 0 ? (
+                    <box flexDirection="row" gap={1}>
+                      <text fg={palette.text}>{`${sessionStore.staged.count} staged`}</text>
+                      <text fg={palette.diffAdded}>{`+${sessionStore.staged.additions}`}</text>
+                      <text fg={palette.diffRemoved}>{`-${sessionStore.staged.deletions}`}</text>
+                    </box>
+                  ) : (
+                    <text fg={palette.textMuted}>clean</text>
+                  )}
+                </box>
+
+                {sessionStore.verify.status !== "idle" || sessionStore.checkpoints.count > 0 ? (
+                  <box flexDirection="row" gap={1} paddingLeft={2}>
+                    {sessionStore.verify.status !== "idle" ? (
+                      <text
+                        fg={sessionStore.verify.status === "passed" ? palette.success : palette.error}
+                      >
+                        {`${sessionStore.verify.tool ?? "check"} ${
+                          sessionStore.verify.status === "passed" ? "✓" : "✗"
+                        }`}
+                      </text>
+                    ) : null}
+                    {sessionStore.checkpoints.count > 0 ? (
+                      <text fg={palette.textMuted}>
+                        {`${sessionStore.checkpoints.count} ckpt` +
+                          (sessionStore.checkpoints.latestLabel
+                            ? ` (${truncateText(sessionStore.checkpoints.latestLabel, 14)})`
+                            : "")}
+                      </text>
+                    ) : null}
+                  </box>
+                ) : null}
+
                 {visibleStaged.map((f: TuiSessionStagedFile) => {
                   const tag = f.kind === "created" ? "A" : f.kind === "deleted" ? "D" : "M"
-                  const conflictTag = f.conflict ? " !" : ""
-                  return <text>{`  [${tag}] ${f.path} (+${f.additions}/-${f.deletions})${conflictTag}`}</text>
+                  const tagColor =
+                    f.kind === "created"
+                      ? palette.diffAdded
+                      : f.kind === "deleted"
+                        ? palette.diffRemoved
+                        : palette.warning
+                  return (
+                    <box flexDirection="row" gap={1} paddingLeft={2}>
+                      <text fg={tagColor}>{`[${tag}]`}</text>
+                      <text fg={palette.text}>{truncatePath(f.path, 22)}</text>
+                      <text fg={palette.diffAdded}>{`+${f.additions}`}</text>
+                      <text fg={palette.diffRemoved}>{`-${f.deletions}`}</text>
+                      {f.conflict ? <text fg={palette.error}>!</text> : null}
+                    </box>
+                  )
                 })}
-                {sessionStore.verify.status === "failed" && sessionStore.verify.summary ? (
-                  <text>{`  ! ${sessionStore.verify.tool ?? "check"}: ${sessionStore.verify.summary}`}</text>
+                {hiddenStagedCount > 0 ? (
+                  <box paddingLeft={2}>
+                    <text fg={palette.textMuted}>{`+${hiddenStagedCount} more staged`}</text>
+                  </box>
                 ) : null}
+
+                {sessionStore.verify.status === "failed" && sessionStore.verify.summary ? (
+                  <box paddingLeft={2}>
+                    <text fg={palette.error}>
+                      {`✗ ${truncateText(sessionStore.verify.summary, 36)}`}
+                    </text>
+                  </box>
+                ) : null}
+
                 {sessionStore.peers.active.length > 0 || sessionStore.peers.conflicts > 0 ? (
-                  <text>
-                    {`  Peers: ${sessionStore.peers.active.length} active` +
-                      (sessionStore.peers.conflicts > 0
-                        ? `, ${sessionStore.peers.conflicts} conflict(s)`
-                        : "")}
+                  <box flexDirection="column" paddingLeft={2}>
+                    <text fg={sessionStore.peers.conflicts > 0 ? palette.warning : palette.info}>
+                      {`Peers: ${sessionStore.peers.active.length} active` +
+                        (sessionStore.peers.conflicts > 0
+                          ? ` · ${sessionStore.peers.conflicts} conflict(s)`
+                          : "")}
+                    </text>
+                    {visiblePeers.map((p: TuiSessionPeer) => (
+                      <text fg={palette.textMuted}>
+                        {`  - ${truncateText(p.name, 22)} (${p.status})`}
+                      </text>
+                    ))}
+                  </box>
+                ) : null}
+              </box>
+            ) : null}
+
+            <box flexDirection="column">
+              <box flexDirection="row" gap={1}>
+                <text fg={memDotColor}>●</text>
+                <text fg={palette.secondary}>MEMORIES</text>
+                <text fg={palette.textMuted}>
+                  {store.stats.total === 0
+                    ? "(empty)"
+                    : `${store.stats.total}` +
+                      (store.stats.stale > 0 ? ` · ${store.stats.stale} stale` : "") +
+                      (store.stats.pending > 0 ? ` · ${store.stats.pending} staged` : "")}
+                </text>
+              </box>
+              {visibleMemories.map((rec: TuiMemoryRecord) => {
+                const isStale = rec.status?.toLowerCase() === "stale"
+                const tagColor = isStale
+                  ? palette.warning
+                  : rec.kind === "gotcha"
+                    ? palette.error
+                    : rec.kind === "decision"
+                      ? palette.accent
+                      : palette.info
+                const label = isStale ? `*${rec.kind}` : rec.kind
+                return (
+                  <box flexDirection="row" gap={1} paddingLeft={2}>
+                    <text fg={tagColor}>{`[${label}]`}</text>
+                    <text fg={isStale ? palette.warning : palette.text}>
+                      {truncateText(rec.headline, 28)}
+                    </text>
+                  </box>
+                )
+              })}
+              {hiddenMemoryCount > 0 ? (
+                <box paddingLeft={2}>
+                  <text fg={palette.textMuted}>{`+${hiddenMemoryCount} more (/memories)`}</text>
+                </box>
+              ) : null}
+            </box>
+
+            {showImmune ? (
+              <box flexDirection="column">
+                <box flexDirection="row" gap={1}>
+                  <text fg={immuneDotColor}>●</text>
+                  <text fg={palette.accent}>IMMUNE</text>
+                  <text fg={palette.textMuted}>
+                    {immuneStore.stats.total > 0
+                      ? `${immuneStore.stats.total} finding${immuneStore.stats.total === 1 ? "" : "s"}` +
+                        (immuneStore.stats.high > 0 ? ` (${immuneStore.stats.high} high)` : "")
+                      : immuneStore.status}
+                  </text>
+                </box>
+                {visibleFindings.map((f: TuiImmuneFinding) => {
+                  const sevColor =
+                    f.severity === "high"
+                      ? palette.error
+                      : f.severity === "medium"
+                        ? palette.warning
+                        : palette.info
+                  const sevTag =
+                    f.severity === "high" ? "HIGH" : f.severity === "medium" ? "MED" : "LOW"
+                  return (
+                    <box flexDirection="row" gap={1} paddingLeft={2}>
+                      <text fg={sevColor}>{`[${sevTag}]`}</text>
+                      <text fg={palette.text}>
+                        {`${truncatePath(f.filePath, 16)}: ${truncateText(f.summary, 22)}`}
+                      </text>
+                    </box>
+                  )
+                })}
+                {hiddenFindingCount > 0 ? (
+                  <box paddingLeft={2}>
+                    <text fg={palette.textMuted}>{`+${hiddenFindingCount} more (/immune)`}</text>
+                  </box>
+                ) : null}
+              </box>
+            ) : null}
+
+            <text fg={palette.textMuted}>ctrl+x b or /basalt to inspect</text>
+          </box>
+        )
+      },
+    })
+
+    // Slot 2: Always-visible 1-line status pill (`prompt.footer.status`).
+    const unslotFooter = ctx.ui.slot({
+      append: "prompt.footer.status",
+      render: () => {
+        if (
+          sessionStore.updatedAt === 0 &&
+          store.updatedAt === 0 &&
+          immuneStore.updatedAt === 0
+        ) {
+          return null
+        }
+        const palette = getPalette()
+        const hasError =
+          immuneStore.stats.high > 0 || sessionStore.verify.status === "failed"
+        const hasWarning =
+          sessionStore.peers.conflicts > 0 ||
+          sessionStore.staged.conflicts > 0 ||
+          store.stats.stale > 0
+        const dotColor = hasError
+          ? palette.error
+          : hasWarning
+            ? palette.warning
+            : palette.success
+
+        return (
+          <box flexDirection="row" gap={1}>
+            <text fg={dotColor}>●</text>
+            <text fg={palette.primary}>Basalt</text>
+            {sessionStore.staged.count > 0 ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>·</text>
+                <text fg={palette.text}>{`${sessionStore.staged.count} staged`}</text>
+                <text fg={palette.diffAdded}>{`+${sessionStore.staged.additions}`}</text>
+                <text fg={palette.diffRemoved}>{`-${sessionStore.staged.deletions}`}</text>
+              </box>
+            ) : null}
+            {sessionStore.verify.status !== "idle" ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>·</text>
+                <text
+                  fg={sessionStore.verify.status === "passed" ? palette.success : palette.error}
+                >
+                  {`${sessionStore.verify.tool ?? "check"} ${
+                    sessionStore.verify.status === "passed" ? "✓" : "✗"
+                  }`}
+                </text>
+              </box>
+            ) : null}
+            {store.stats.total > 0 ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>·</text>
+                <text fg={store.stats.stale > 0 ? palette.warning : palette.textMuted}>
+                  {`${store.stats.total} mem` +
+                    (store.stats.stale > 0 ? ` (${store.stats.stale} stale)` : "")}
+                </text>
+              </box>
+            ) : null}
+            {immuneStore.stats.high > 0 ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>·</text>
+                <text fg={palette.error}>{`${immuneStore.stats.high} high!`}</text>
+              </box>
+            ) : null}
+            {sessionStore.peers.conflicts > 0 ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>·</text>
+                <text fg={palette.warning}>{`${sessionStore.peers.conflicts} conflict`}</text>
+              </box>
+            ) : null}
+          </box>
+        )
+      },
+    })
+
+    // Slot 3: Contextual composer alert banner (`session.composer.top`).
+    const unslotBanner = ctx.ui.slot({
+      append: "session.composer.top",
+      render: () => {
+        const alert = computeUrgentAlert(sessionStore, immuneStore, uiStore.dismissedAlertAt)
+        if (!alert) return null
+        const palette = getPalette()
+        const accentColor = alert.severity === "error" ? palette.error : palette.warning
+        const icon = alert.severity === "error" ? "✗" : "⚠"
+
+        return (
+          <box
+            border
+            borderStyle="rounded"
+            borderColor={accentColor}
+            backgroundColor={palette.backgroundPanel}
+            paddingLeft={1}
+            paddingRight={1}
+            flexDirection="row"
+            justifyContent="space-between"
+            gap={1}
+          >
+            <box flexDirection="row" gap={1}>
+              <text fg={accentColor}>{`${icon} ${alert.title}`}</text>
+              <text fg={palette.text}>{truncateText(alert.message, 64)}</text>
+            </box>
+            <text fg={palette.textMuted}>{`/basalt ${alert.targetTab} · ctrl+p dismiss`}</text>
+          </box>
+        )
+      },
+    })
+
+    // Slot 4: Interactive "Basalt Inspector" (`session.panel`).
+    const unslotPanel = ctx.ui.slot({
+      append: "session.panel",
+      render: (input) => {
+        if (input.name !== "basalt") return null
+        activePanelControls = {
+          focused: input.focused,
+          close: input.close,
+          toggleFullscreen: input.toggleFullscreen,
+        }
+
+        const palette = getPalette()
+        const tab = uiStore.panelTab
+        const isWide = input.presentation === "fullscreen" || input.width >= 100
+        const items = getPanelItems(
+          tab,
+          sessionStore,
+          store,
+          immuneStore,
+          uiStore.memoryFilter,
+        )
+        const clampedIndex =
+          items.length > 0 ? Math.min(Math.max(0, uiStore.selectedIndex), items.length - 1) : 0
+        const selected = items[clampedIndex]
+
+        const renderTabPill = (target: PanelTab, num: string, label: string, count?: number) => {
+          const active = tab === target
+          const text = count !== undefined ? `[${num}] ${label} (${count})` : `[${num}] ${label}`
+          return (
+            <text fg={active ? palette.primary : palette.textMuted}>
+              {active ? `*${text}` : text}
+            </text>
+          )
+        }
+
+        const renderItemRow = (item: InspectorItem, idx: number) => {
+          const isSel = idx === clampedIndex
+          const prefix = isSel ? ">" : " "
+          const rowBg = isSel ? palette.backgroundPanel : undefined
+          if (item.kind === "staged") {
+            const f = item.file
+            const tag = f.kind === "created" ? "A" : f.kind === "deleted" ? "D" : "M"
+            const tagColor =
+              f.kind === "created"
+                ? palette.diffAdded
+                : f.kind === "deleted"
+                  ? palette.diffRemoved
+                  : palette.warning
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={tagColor}>{`[${tag}]`}</text>
+                <text fg={palette.text}>{truncatePath(f.path, isWide ? 34 : 26)}</text>
+                <text fg={palette.diffAdded}>{`+${f.additions}`}</text>
+                <text fg={palette.diffRemoved}>{`-${f.deletions}`}</text>
+                {f.conflict ? <text fg={palette.error}>!</text> : null}
+              </box>
+            )
+          }
+          if (item.kind === "checkpoint") {
+            const c = item.checkpoint
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={palette.info}>[ckpt]</text>
+                <text fg={palette.text}>
+                  {truncateText(c.label ? `${c.label} (#${c.id})` : `#${c.id}`, 36)}
+                </text>
+              </box>
+            )
+          }
+          if (item.kind === "memory") {
+            const r = item.record
+            const isStale = r.status?.toLowerCase() === "stale"
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={isStale ? palette.warning : palette.secondary}>
+                  {`[${isStale ? `*${r.kind}` : r.kind}]`}
+                </text>
+                <text fg={isStale ? palette.warning : palette.text}>
+                  {truncateText(r.headline, isWide ? 38 : 28)}
+                </text>
+              </box>
+            )
+          }
+          if (item.kind === "immune") {
+            const f = item.finding
+            const sevColor =
+              f.severity === "high"
+                ? palette.error
+                : f.severity === "medium"
+                  ? palette.warning
+                  : palette.info
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={sevColor}>{`[${f.severity.toUpperCase()}]`}</text>
+                <text fg={palette.text}>
+                  {`${truncatePath(f.filePath, 18)}: ${truncateText(f.summary, 24)}`}
+                </text>
+              </box>
+            )
+          }
+          if (item.kind === "peer") {
+            const p = item.peer
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={palette.info}>[peer]</text>
+                <text fg={palette.text}>{`${truncateText(p.name, 22)} (${p.status})`}</text>
+              </box>
+            )
+          }
+          const d = item.detail
+          return (
+            <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+              <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+              <text fg={palette.warning}>[conflict]</text>
+              <text fg={palette.text}>{truncatePath(d.path, 30)}</text>
+            </box>
+          )
+        }
+
+        const renderDetailPane = () => {
+          if (tab === "session" && (!selected || selected.kind === "staged")) {
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.primary}>Verify & Staged Summary</text>
+                <text
+                  fg={
+                    sessionStore.verify.status === "failed"
+                      ? palette.error
+                      : sessionStore.verify.status === "passed"
+                        ? palette.success
+                        : palette.textMuted
+                  }
+                >
+                  {`Verify (${sessionStore.verify.tool ?? "check"}): ${sessionStore.verify.status}` +
+                    (sessionStore.verify.errorCount > 0
+                      ? ` (${sessionStore.verify.errorCount} errors)`
+                      : "")}
+                </text>
+                {sessionStore.verify.summary ? (
+                  <text fg={palette.text}>{sessionStore.verify.summary}</text>
+                ) : null}
+                {((sessionStore.verify.errorLines ?? []) as readonly string[])
+                  .slice(0, 6)
+                  .map((line: string) => (
+                    <text fg={palette.error}>{`  ${line}`}</text>
+                  ))}
+                {selected?.kind === "staged" ? (
+                  <box flexDirection="column" paddingTop={1}>
+                    <text fg={palette.secondary}>{`File: ${selected.file.path}`}</text>
+                    <text fg={palette.text}>
+                      {`${selected.file.kind} · +${selected.file.additions} / -${selected.file.deletions}` +
+                        (selected.file.conflict ? " · CONFLICT" : "")}
+                    </text>
+                  </box>
+                ) : null}
+              </box>
+            )
+          }
+          if (selected?.kind === "checkpoint") {
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.primary}>{`Checkpoint #${selected.checkpoint.id}`}</text>
+                <text fg={palette.text}>
+                  {`Label: ${selected.checkpoint.label ?? "(unlabeled)"}`}
+                </text>
+                {selected.checkpoint.createdAt !== undefined ? (
+                  <text fg={palette.textMuted}>
+                    {`Created: ${String(selected.checkpoint.createdAt)}`}
                   </text>
                 ) : null}
-                {visiblePeers.map((p: TuiSessionPeer) => (
-                  <text>{`    - ${p.name} (${p.status})`}</text>
+              </box>
+            )
+          }
+          if (selected?.kind === "memory") {
+            const r = selected.record
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.primary}>{r.headline}</text>
+                <text fg={r.status === "stale" ? palette.warning : palette.info}>
+                  {`${r.kind} · ${r.status} · importance ${Math.round((r.importance ?? 0) * 100)}%` +
+                    (r.confidence !== undefined
+                      ? ` · confidence ${Math.round(r.confidence * 100)}%`
+                      : "")}
+                </text>
+                {r.body ? <text fg={palette.text}>{r.body}</text> : null}
+                {r.paths.length > 0 ? (
+                  <text fg={palette.secondary}>{`Paths: ${r.paths.join(", ")}`}</text>
+                ) : null}
+                {r.symbols && r.symbols.length > 0 ? (
+                  <text fg={palette.accent}>{`Symbols: ${r.symbols.join(", ")}`}</text>
+                ) : null}
+                {r.tags && r.tags.length > 0 ? (
+                  <text fg={palette.textMuted}>{`Tags: ${r.tags.join(", ")}`}</text>
+                ) : null}
+              </box>
+            )
+          }
+          if (selected?.kind === "immune") {
+            const f = selected.finding
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={f.severity === "high" ? palette.error : palette.warning}>
+                  {`[${f.severity.toUpperCase()}] ${f.filePath}${f.symbol ? ` :: ${f.symbol}` : ""}`}
+                </text>
+                <text fg={palette.textMuted}>{`Source: ${f.source}`}</text>
+                <text fg={palette.text}>{f.summary}</text>
+                {f.counterexample ? (
+                  <box flexDirection="column" paddingTop={1}>
+                    <text fg={palette.warning}>Counterexample:</text>
+                    <text fg={palette.text}>{f.counterexample}</text>
+                  </box>
+                ) : null}
+              </box>
+            )
+          }
+          if (selected?.kind === "peer") {
+            const p = selected.peer
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.primary}>{p.name}</text>
+                <text fg={palette.text}>{`Session ID: ${p.sessionId}`}</text>
+                <text fg={palette.info}>{`Status: ${p.status}`}</text>
+              </box>
+            )
+          }
+          if (selected?.kind === "conflict") {
+            const d = selected.detail
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.warning}>{`Conflict: ${d.path}`}</text>
+                {d.symbol ? <text fg={palette.accent}>{`Symbol: ${d.symbol}`}</text> : null}
+                {d.peers && d.peers.length > 0 ? (
+                  <text fg={palette.text}>{`Peers: ${d.peers.join(", ")}`}</text>
+                ) : null}
+                {d.summary ? <text fg={palette.text}>{d.summary}</text> : null}
+              </box>
+            )
+          }
+          return <text fg={palette.textMuted}>No item selected</text>
+        }
+
+        return (
+          <box flexDirection="column" padding={1} gap={1}>
+            <box
+              backgroundColor={palette.backgroundPanel}
+              border
+              borderColor={input.focused ? palette.borderActive : palette.border}
+              paddingLeft={1}
+              paddingRight={1}
+              flexDirection="row"
+              justifyContent="space-between"
+              gap={1}
+            >
+              <text fg={palette.primary}>BASALT INSPECTOR</text>
+              <box flexDirection="row" gap={2}>
+                {renderTabPill("session", "1", "Session", sessionStore.staged.count)}
+                {renderTabPill("memory", "2", "Memory", store.stats.total)}
+                {renderTabPill("immune", "3", "Immune", immuneStore.stats.total)}
+                {renderTabPill("peers", "4", "Peers", sessionStore.peers.active.length)}
+              </box>
+              <text fg={palette.textMuted}>
+                {input.presentation === "fullscreen" ? "fullscreen" : "panel"}
+              </text>
+            </box>
+
+            {tab === "memory" ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>Filter:</text>
+                {MEMORY_FILTERS.map((f) => (
+                  <text fg={uiStore.memoryFilter === f ? palette.accent : palette.textMuted}>
+                    {uiStore.memoryFilter === f ? `[${f}]` : f}
+                  </text>
                 ))}
               </box>
+            ) : tab === "immune" && immuneStore.summary ? (
+              <text fg={palette.textMuted}>{immuneStore.summary}</text>
             ) : null}
-            <text>{summary}</text>
-            {visible.map((rec: TuiMemoryRecord) => {
-              const tag = rec.status === "stale" ? `*stale [${rec.kind}]` : `[${rec.kind}]`
-              return <text>{`  ${tag} ${rec.headline}`}</text>
-            })}
-            {showImmune ? (
-              <box flexDirection="column" paddingTop={1}>
-                <text>{immuneSummary}</text>
-                {visibleFindings.map((f: TuiImmuneFinding) => (
-                  <text>{`  [${f.severity.toUpperCase()}] ${f.filePath}: ${f.summary}`}</text>
-                ))}
+
+            <box flexDirection={isWide ? "row" : "column"} gap={1} flexGrow={1}>
+              <box
+                border
+                borderColor={palette.border}
+                padding={1}
+                flexDirection="column"
+                flexGrow={1}
+              >
+                {items.length > 0 ? (
+                  items.slice(0, 18).map((item, idx) => renderItemRow(item, idx))
+                ) : (
+                  <text fg={palette.textMuted}>{`No items in ${tab} view`}</text>
+                )}
               </box>
-            ) : null}
+
+              <box
+                border
+                borderColor={palette.border}
+                backgroundColor={palette.backgroundPanel}
+                padding={1}
+                flexDirection="column"
+                flexGrow={1}
+              >
+                {renderDetailPane()}
+              </box>
+            </box>
+
+            <text fg={palette.textMuted}>
+              {tab === "memory"
+                ? "1-4/Tab: tabs · j/k: select · m: filter · f: fullscreen · r: refresh · q/Esc: close"
+                : "1-4/Tab: tabs · j/k: select · f: fullscreen · r: refresh · q/Esc: close"}
+            </text>
           </box>
         )
       },
@@ -446,8 +2077,12 @@ export function createTuiSetup(
       } catch {
         // Ignore close errors on teardown.
       }
+      activePanelControls = undefined
       unlisten()
-      unslot()
+      unslotSidebar()
+      unslotFooter()
+      unslotBanner()
+      unslotPanel()
     }
   }
 }

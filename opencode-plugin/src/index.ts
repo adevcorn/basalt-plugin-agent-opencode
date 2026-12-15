@@ -452,6 +452,7 @@ export type MemoryRecordBody = {
   choice?: string
   rejected?: string
   rationale?: string
+  alternatives?: string[] | string
   rule?: string
   cause?: string
   consequence?: string
@@ -464,13 +465,18 @@ export type MemoryRecordBody = {
   summary?: string
   name?: string
   owner?: string
+  tags?: string[]
 }
 
 export type MemoryRecordView = {
   id: string
   status: string
   importance?: number
+  confidence?: number
   valid_at_version?: number
+  updated_at?: string | number
+  updatedAt?: string | number
+  tags?: string[]
   body: MemoryRecordBody
   edges?: MemoryEdgeRef[]
   invalidation?: { paths?: string[]; symbols?: string[] }
@@ -491,6 +497,11 @@ export type MemoryStateSnapshot = {
     headline: string
     importance: number
     paths: string[]
+    body?: string
+    tags?: string[]
+    updatedAt?: string | number
+    confidence?: number
+    symbols?: string[]
   }>
   stats: {
     total: number
@@ -514,6 +525,8 @@ export type ImmuneStateSnapshot = {
   updatedAt: number
   enabled: boolean
   status: "idle" | "clean" | "findings"
+  checkedAt?: number
+  summary?: string
   findings: ImmuneFindingView[]
   stats: {
     total: number
@@ -538,11 +551,25 @@ export type SessionPeerView = {
   status: string
 }
 
+export type SessionCheckpointView = {
+  id: string
+  label?: string
+  createdAt?: string | number
+}
+
+export type SessionConflictDetail = {
+  path: string
+  peers?: string[]
+  symbol?: string
+  summary?: string
+}
+
 export type SessionVerifyState = {
   status: "idle" | "passed" | "failed"
   tool?: string
   errorCount: number
   summary?: string
+  errorLines?: string[]
 }
 
 export type SessionStateSnapshot = {
@@ -558,10 +585,12 @@ export type SessionStateSnapshot = {
   checkpoints: {
     count: number
     latestLabel?: string
+    items?: SessionCheckpointView[]
   }
   peers: {
     active: SessionPeerView[]
     conflicts: number
+    conflictDetails?: SessionConflictDetail[]
   }
   toast?: MemoryToast
 }
@@ -857,6 +886,97 @@ function recordPaths(record: MemoryRecordView): string[] {
   return [...out]
 }
 
+function recordSymbols(record: MemoryRecordView): string[] {
+  const out = new Set<string>()
+  for (const e of record.edges ?? []) {
+    if (e.target === "symbol" && e.name && e.name.trim()) {
+      out.add(e.name.trim())
+    }
+  }
+  for (const s of record.invalidation?.symbols ?? []) {
+    if (typeof s === "string" && s.trim()) {
+      out.add(s.trim())
+    }
+  }
+  return [...out]
+}
+
+function recordTags(record: MemoryRecordView): string[] {
+  const out = new Set<string>()
+  for (const t of record.tags ?? []) {
+    if (typeof t === "string" && t.trim()) out.add(t.trim())
+  }
+  for (const t of record.body?.tags ?? []) {
+    if (typeof t === "string" && t.trim()) out.add(t.trim())
+  }
+  return [...out]
+}
+
+/** Format a typed `MemoryRecordView` body into inspectable multi-line text capped at 2000 chars. */
+export function formatRecordBody(record: MemoryRecordView): string | undefined {
+  const b = record.body as Record<string, unknown> | undefined
+  if (!b || typeof b !== "object") return undefined
+
+  const orderedKeys = [
+    "summary",
+    "choice",
+    "rationale",
+    "alternatives",
+    "rejected",
+    "rule",
+    "cause",
+    "consequence",
+    "mitigation",
+    "command",
+    "exit_code",
+    "changed",
+    "passed",
+    "failed",
+    "owner",
+    "name",
+  ]
+  const seen = new Set<string>(["kind", "tags"])
+  const lines: string[] = []
+
+  const pushEntry = (key: string, val: unknown) => {
+    if (val === undefined || val === null) return
+    if (Array.isArray(val)) {
+      const items = val
+        .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item)))
+        .filter(Boolean)
+      if (items.length > 0) {
+        lines.push(`${key}: ${items.join(", ")}`)
+      }
+      return
+    }
+    if (typeof val === "string") {
+      const clean = val.trim()
+      if (clean) lines.push(`${key}: ${clean}`)
+      return
+    }
+    if (typeof val === "number" || typeof val === "boolean") {
+      lines.push(`${key}: ${String(val)}`)
+      return
+    }
+    if (typeof val === "object") {
+      lines.push(`${key}: ${JSON.stringify(val)}`)
+    }
+  }
+
+  for (const key of orderedKeys) {
+    seen.add(key)
+    pushEntry(key, b[key])
+  }
+  for (const [key, val] of Object.entries(b)) {
+    if (seen.has(key)) continue
+    pushEntry(key, val)
+  }
+
+  if (lines.length === 0) return undefined
+  const joined = lines.join("\n")
+  return joined.length > 2000 ? `${joined.slice(0, 1997)}...` : joined
+}
+
 export function buildMemorySnapshot(
   records: MemoryRecordView[],
   toast?: MemoryToast,
@@ -865,14 +985,25 @@ export function buildMemorySnapshot(
   const pending = records.filter((r) => r.status?.toLowerCase() === "candidate").length
   return {
     updatedAt: Date.now(),
-    records: records.slice(0, 30).map((r) => ({
-      id: r.id,
-      kind: r.body?.kind ?? "unknown",
-      status: r.status ?? "active",
-      headline: formatRecordHeadline(r),
-      importance: typeof r.importance === "number" ? r.importance : 0.5,
-      paths: recordPaths(r),
-    })),
+    records: records.slice(0, 30).map((r) => {
+      const body = formatRecordBody(r)
+      const tags = recordTags(r)
+      const symbols = recordSymbols(r)
+      const updatedAt = r.updatedAt ?? r.updated_at
+      return {
+        id: r.id,
+        kind: r.body?.kind ?? "unknown",
+        status: r.status ?? "active",
+        headline: formatRecordHeadline(r),
+        importance: typeof r.importance === "number" ? r.importance : 0.5,
+        paths: recordPaths(r),
+        ...(body ? { body } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+        ...(typeof r.confidence === "number" ? { confidence: r.confidence } : {}),
+        ...(symbols.length > 0 ? { symbols } : {}),
+      }
+    }),
     stats: {
       total: records.length,
       stale,
@@ -1311,10 +1442,19 @@ export function buildImmuneSnapshot(
     else if (f.severity === "low") low++
     else medium++
   }
+  const now = Date.now()
+  const summary =
+    opts.status === "clean"
+      ? "Clean — no concrete defects found"
+      : findings.length > 0
+        ? `${findings.length} finding${findings.length === 1 ? "" : "s"} (${high} high, ${medium} med, ${low} low)`
+        : "Idle"
   return {
-    updatedAt: Date.now(),
+    updatedAt: now,
+    checkedAt: now,
     enabled: opts.enabled,
     status: opts.status,
+    summary,
     findings: findings.slice(0, 20),
     stats: {
       total: findings.length,
@@ -1472,7 +1612,7 @@ export async function runImmunePeerPass(params: {
             : {}),
           summary,
           ...(typeof raw?.counterexample === "string" && raw.counterexample.trim()
-            ? { counterexample: raw.counterexample.trim().slice(0, 240) }
+            ? { counterexample: raw.counterexample.trim().slice(0, 500) }
             : {}),
           source: "red_team",
         })
@@ -1535,6 +1675,41 @@ export async function runImmunePeerPass(params: {
   return { findings: combined, snapshot }
 }
 
+function formatDiagnosticLine(item: unknown): string {
+  if (typeof item === "string") {
+    return item.replace(/\s+/g, " ").trim().slice(0, 160)
+  }
+  if (item && typeof item === "object") {
+    const obj = item as {
+      file?: unknown
+      path?: unknown
+      line?: unknown
+      message?: unknown
+      summary?: unknown
+      error?: unknown
+    }
+    const loc =
+      typeof obj.file === "string"
+        ? obj.file
+        : typeof obj.path === "string"
+          ? obj.path
+          : ""
+    const linePart = typeof obj.line === "number" ? `:${obj.line}` : ""
+    const msg =
+      (typeof obj.message === "string" && obj.message) ||
+      (typeof obj.summary === "string" && obj.summary) ||
+      (typeof obj.error === "string" && obj.error) ||
+      ""
+    if (loc && msg) {
+      return `${loc}${linePart}: ${msg}`.replace(/\s+/g, " ").trim().slice(0, 160)
+    }
+    if (msg) {
+      return msg.replace(/\s+/g, " ").trim().slice(0, 160)
+    }
+  }
+  return JSON.stringify(item).replace(/\s+/g, " ").trim().slice(0, 160)
+}
+
 /** Parse JSON or text output from Basalt `check` / `verify` into a compact verify status. */
 export function parseCheckResult(
   tool: string,
@@ -1556,11 +1731,12 @@ export function parseCheckResult(
         message?: unknown
       }
       if (parsed && typeof parsed === "object") {
-        const diagCount = Array.isArray(parsed.diagnostics)
-          ? parsed.diagnostics.length
+        const rawDiagItems = Array.isArray(parsed.diagnostics)
+          ? parsed.diagnostics
           : Array.isArray(parsed.errors)
-            ? parsed.errors.length
-            : 0
+            ? parsed.errors
+            : []
+        const diagCount = rawDiagItems.length
         const explicitCount =
           typeof parsed.error_count === "number"
             ? parsed.error_count
@@ -1581,24 +1757,34 @@ export function parseCheckResult(
           (typeof parsed.error === "string" && parsed.error) ||
           (typeof parsed.summary === "string" && parsed.summary) ||
           (typeof parsed.message === "string" && parsed.message) ||
-          (Array.isArray(parsed.diagnostics) && parsed.diagnostics[0]
-            ? typeof parsed.diagnostics[0] === "string"
-              ? parsed.diagnostics[0]
-              : JSON.stringify(parsed.diagnostics[0])
-            : "") ||
-          (Array.isArray(parsed.errors) && parsed.errors[0]
-            ? typeof parsed.errors[0] === "string"
-              ? parsed.errors[0]
-              : JSON.stringify(parsed.errors[0])
+          (rawDiagItems[0]
+            ? typeof rawDiagItems[0] === "string"
+              ? rawDiagItems[0]
+              : JSON.stringify(rawDiagItems[0])
             : "")
         const summary = rawSummary
           ? String(rawSummary).replace(/\s+/g, " ").trim().slice(0, 120)
           : undefined
+        const errorLineSet = new Set<string>()
+        for (const item of rawDiagItems) {
+          const line = formatDiagnosticLine(item)
+          if (line) errorLineSet.add(line)
+          if (errorLineSet.size >= 12) break
+        }
+        if (errorLineSet.size === 0 && failed && rawSummary) {
+          for (const part of String(rawSummary).split(/\r?\n/)) {
+            const clean = part.replace(/\s+/g, " ").trim().slice(0, 160)
+            if (clean) errorLineSet.add(clean)
+            if (errorLineSet.size >= 12) break
+          }
+        }
+        const errorLines = [...errorLineSet]
         return {
           status: failed ? "failed" : "passed",
           tool,
           errorCount,
           ...(summary ? { summary } : {}),
+          ...(errorLines.length > 0 ? { errorLines } : {}),
         }
       }
     } catch {
@@ -1608,11 +1794,15 @@ export function parseCheckResult(
 
   const failed = Boolean(isError) || /\b(error|failed)\b/i.test(trimmed)
   const summary = trimmed ? trimmed.replace(/\s+/g, " ").trim().slice(0, 120) : undefined
+  const errorLines = failed && trimmed
+    ? [...new Set(trimmed.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim().slice(0, 160)).filter(Boolean))].slice(0, 12)
+    : []
   return {
     status: failed ? "failed" : "passed",
     tool,
     errorCount: failed ? 1 : 0,
     ...(summary ? { summary } : {}),
+    ...(errorLines.length > 0 ? { errorLines } : {}),
   }
 }
 
@@ -1775,7 +1965,7 @@ export async function refreshSessionDashboard(params: {
             ? parsed.deletions
             : files.reduce((sum, f) => sum + f.deletions, 0),
         conflicts: conflictCount,
-        files: files.slice(0, 12),
+        files: files.slice(0, 30),
       }
     }
   }
@@ -1783,8 +1973,16 @@ export async function refreshSessionDashboard(params: {
   let checkpoints: SessionStateSnapshot["checkpoints"] = { count: 0 }
   if (ckptRes.status === "fulfilled") {
     const raw = parseToolJson<
-      | Array<{ label?: unknown; id?: unknown }>
-      | { checkpoints?: Array<{ label?: unknown; id?: unknown }> }
+      | Array<{ label?: unknown; id?: unknown; created_at?: unknown; createdAt?: unknown; timestamp?: unknown }>
+      | {
+          checkpoints?: Array<{
+            label?: unknown
+            id?: unknown
+            created_at?: unknown
+            createdAt?: unknown
+            timestamp?: unknown
+          }>
+        }
     >(ckptRes.value)
     const list = Array.isArray(raw)
       ? raw
@@ -1794,9 +1992,27 @@ export async function refreshSessionDashboard(params: {
     const last = list.length > 0 ? list[list.length - 1] : undefined
     const latestLabel =
       typeof last?.label === "string" && last.label.trim() ? last.label.trim() : undefined
+    const items: SessionCheckpointView[] = list.slice(0, 20).map((c, idx) => {
+      const id =
+        c?.id !== undefined && c?.id !== null && String(c.id).trim()
+          ? String(c.id)
+          : String(idx + 1)
+      const label = typeof c?.label === "string" && c.label.trim() ? c.label.trim() : undefined
+      const createdAtRaw = c?.createdAt ?? c?.created_at ?? c?.timestamp
+      const createdAt =
+        typeof createdAtRaw === "string" || typeof createdAtRaw === "number"
+          ? createdAtRaw
+          : undefined
+      return {
+        id,
+        ...(label ? { label } : {}),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+      }
+    })
     checkpoints = {
       count: list.length,
       ...(latestLabel ? { latestLabel } : {}),
+      ...(items.length > 0 ? { items } : {}),
     }
   }
 
@@ -1854,6 +2070,7 @@ export async function refreshSessionDashboard(params: {
   }
 
   let peerConflicts = 0
+  const conflictDetails: SessionConflictDetail[] = []
   if (activePeers.length > 0) {
     try {
       const radarRes = await mcpClient.callTool("peer_conflict_radar", {})
@@ -1862,14 +2079,53 @@ export async function refreshSessionDashboard(params: {
         overlaps?: unknown[]
         conflict_count?: unknown
       }>(radarRes)
+      const conflictItems = Array.isArray(radar?.conflicts)
+        ? radar.conflicts
+        : Array.isArray(radar?.overlaps)
+          ? radar.overlaps
+          : []
       peerConflicts =
         typeof radar?.conflict_count === "number"
           ? radar.conflict_count
-          : Array.isArray(radar?.conflicts)
-            ? radar.conflicts.length
-            : Array.isArray(radar?.overlaps)
-              ? radar.overlaps.length
-              : 0
+          : conflictItems.length
+      for (const entry of conflictItems.slice(0, 20)) {
+        if (!entry || typeof entry !== "object") continue
+        const obj = entry as {
+          path?: unknown
+          file?: unknown
+          file_path?: unknown
+          peers?: unknown
+          sessions?: unknown
+          symbol?: unknown
+          summary?: unknown
+          message?: unknown
+        }
+        const pathRaw =
+          (typeof obj.path === "string" && obj.path) ||
+          (typeof obj.file === "string" && obj.file) ||
+          (typeof obj.file_path === "string" && obj.file_path) ||
+          ""
+        if (!pathRaw.trim()) continue
+        const rawPeers = Array.isArray(obj.peers)
+          ? obj.peers
+          : Array.isArray(obj.sessions)
+            ? obj.sessions
+            : []
+        const peersList = rawPeers.map((p) => String(p).trim()).filter(Boolean)
+        const symbol =
+          typeof obj.symbol === "string" && obj.symbol.trim() ? obj.symbol.trim() : undefined
+        const summaryRaw =
+          (typeof obj.summary === "string" && obj.summary) ||
+          (typeof obj.message === "string" && obj.message) ||
+          ""
+        const summary = summaryRaw.trim() ? summaryRaw.trim().slice(0, 240) : undefined
+        conflictDetails.push({
+          path: normalizePathSlashes(pathRaw),
+          ...(peersList.length > 0 ? { peers: peersList } : {}),
+          ...(symbol ? { symbol } : {}),
+          ...(summary ? { summary } : {}),
+        })
+      }
     } catch {
       peerConflicts = 0
     }
@@ -1892,6 +2148,7 @@ export async function refreshSessionDashboard(params: {
     peers: {
       active: activePeers.slice(0, 6),
       conflicts: peerConflicts,
+      ...(conflictDetails.length > 0 ? { conflictDetails } : {}),
     },
     ...(toast ? { toast } : {}),
   }
