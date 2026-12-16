@@ -6,12 +6,13 @@
 //   - `prompt.footer.status`: always-visible 1-line live status pill
 //   - `session.composer.top`: dismissible urgent alert banner
 //   - `session.panel`: tabbed, keyboard-navigable "Basalt Inspector"
-//   - `keymap.layer` + `ui.dialog`: /basalt, /memories, /immune, /checkpoints
+//   - `keymap.layer` + `ui.dialog`: /basalt, /memories, /immune, /checkpoints, /sessions, /detach
 //   - `attention.notify`: blurred OS alert + sound on new failures/high findings
 //
 // Self-contained single file (type-only `@opencode/plugin/tui` + Node built-ins)
 // so `plugin-agent-opencode` can embed it directly via `include_str!`.
-import { readFileSync, watch, type FSWatcher } from "node:fs"
+import { execFile } from "node:child_process"
+import { readFileSync, watch, writeFileSync, type FSWatcher } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin/tui"
@@ -147,7 +148,43 @@ export type TuiPalette = {
   diffRemoved: string
 }
 
-export type PanelTab = "session" | "memory" | "immune" | "peers"
+export type TuiWorkspaceSession = {
+  sessionId: string
+  status: string
+  liveStatus: string
+  agent?: string
+  shadowPath: string
+  remoteAgentUrl?: string
+  confinement: string
+  immune: boolean
+  pendingCount?: number
+}
+
+export type TuiSessionsSnapshot = {
+  updatedAt: number
+  workspace: string
+  sessions: TuiWorkspaceSession[]
+  error?: string
+}
+
+export type LobbyHandoffPayload = {
+  action: "attach" | "open" | "lobby" | "quit"
+  session_id?: string
+  agent_url?: string
+  shadow_path?: string
+}
+
+export type BasaltCliRunner = (
+  args: string[],
+) => Promise<{ stdout: string; stderr: string }>
+
+export type TuiSetupDeps = {
+  env?: Record<string, string | undefined>
+  cliRunner?: BasaltCliRunner
+  requestExit?: () => void
+}
+
+export type PanelTab = "session" | "memory" | "immune" | "peers" | "sessions"
 export type MemoryFilter = "all" | "stale" | "staged"
 
 export type BasaltUiState = {
@@ -173,6 +210,7 @@ export type InspectorItem =
   | { kind: "immune"; finding: TuiImmuneFinding }
   | { kind: "peer"; peer: TuiSessionPeer }
   | { kind: "conflict"; detail: TuiSessionConflictDetail }
+  | { kind: "workspace_session"; session: TuiWorkspaceSession }
 
 const DARK_PALETTE: TuiPalette = {
   primary: "#fab283",
@@ -210,7 +248,7 @@ const LIGHT_PALETTE: TuiPalette = {
   diffRemoved: "#c53030",
 }
 
-const PANEL_TABS: readonly PanelTab[] = ["session", "memory", "immune", "peers"]
+const PANEL_TABS: readonly PanelTab[] = ["session", "memory", "immune", "peers", "sessions"]
 const MEMORY_FILTERS: readonly MemoryFilter[] = ["all", "stale", "staged"]
 
 function extractColorString(value: unknown, mode: "dark" | "light"): string | undefined {
@@ -415,12 +453,132 @@ export function computeUrgentAlert(
   return undefined
 }
 
+function normalizeWorkspaceSessionEntry(
+  rawSession: Record<string, unknown>,
+  liveStatus?: unknown,
+  pendingCount?: unknown,
+): TuiWorkspaceSession | undefined {
+  const idRaw = rawSession.session_id ?? rawSession.sessionId ?? rawSession.id
+  if (idRaw === undefined || idRaw === null || !String(idRaw).trim()) return undefined
+  const status = typeof rawSession.status === "string" ? rawSession.status.trim() : "unknown"
+  const live =
+    typeof liveStatus === "string" && liveStatus.trim() ? liveStatus.trim() : status
+  const confinementRaw =
+    typeof rawSession.confinement === "string" ? rawSession.confinement.trim() : ""
+  return {
+    sessionId: String(idRaw),
+    status,
+    liveStatus: live,
+    ...(typeof rawSession.agent === "string" && rawSession.agent.trim()
+      ? { agent: rawSession.agent.trim() }
+      : {}),
+    shadowPath: String(rawSession.shadow_path ?? rawSession.shadowPath ?? ""),
+    ...(typeof rawSession.remote_agent_url === "string" && rawSession.remote_agent_url.trim()
+      ? { remoteAgentUrl: rawSession.remote_agent_url.trim() }
+      : typeof rawSession.remoteAgentUrl === "string" && rawSession.remoteAgentUrl.trim()
+        ? { remoteAgentUrl: rawSession.remoteAgentUrl.trim() }
+        : {}),
+    confinement: confinementRaw || "none (unknown)",
+    immune: Boolean(rawSession.immune),
+    ...(typeof pendingCount === "number" ? { pendingCount } : {}),
+  }
+}
+
+/** Parse JSON output of `basalt session list --json` and sort running sessions first. */
+export function parseSessionListJson(raw: string): TuiWorkspaceSession[] {
+  try {
+    const parsed = JSON.parse(raw) as {
+      sessions?: Array<{
+        session?: Record<string, unknown>
+        live_status?: unknown
+        pending_count?: unknown
+      }>
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.sessions)) {
+      return []
+    }
+    const items: TuiWorkspaceSession[] = []
+    for (const row of parsed.sessions) {
+      if (!row || typeof row !== "object" || !row.session || typeof row.session !== "object") {
+        continue
+      }
+      const norm = normalizeWorkspaceSessionEntry(
+        row.session,
+        row.live_status,
+        row.pending_count,
+      )
+      if (norm) items.push(norm)
+    }
+    return items.sort((a, b) => {
+      const aRun = a.liveStatus.toLowerCase() === "running" ? 0 : 1
+      const bRun = b.liveStatus.toLowerCase() === "running" ? 0 : 1
+      if (aRun !== bRun) return aRun - bRun
+      if (/^\d+$/.test(a.sessionId) && /^\d+$/.test(b.sessionId)) {
+        if (a.sessionId.length !== b.sessionId.length) {
+          return b.sessionId.length - a.sessionId.length
+        }
+        return a.sessionId === b.sessionId ? 0 : b.sessionId > a.sessionId ? 1 : -1
+      }
+      return b.sessionId.localeCompare(a.sessionId)
+    })
+  } catch {
+    return []
+  }
+}
+
+/** Parse JSON output of `basalt session start --json`. */
+export function parseStartedSessionJson(raw: string): TuiWorkspaceSession | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+    const inner =
+      parsed.session && typeof parsed.session === "object" && !Array.isArray(parsed.session)
+        ? (parsed.session as Record<string, unknown>)
+        : parsed
+    return normalizeWorkspaceSessionEntry(inner, inner.status ?? "running", 0)
+  } catch {
+    return undefined
+  }
+}
+
+export function writeLobbyHandoff(
+  handoffPath: string,
+  payload: LobbyHandoffPayload,
+): boolean {
+  try {
+    writeFileSync(handoffPath, JSON.stringify(payload, null, 2), "utf8")
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function createBasaltCliRunner(basaltBin: string): BasaltCliRunner {
+  return (args: string[]) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        basaltBin,
+        args,
+        { windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          if (err) {
+            const detail = stderr?.trim() || stdout?.trim() || err.message
+            reject(new Error(detail))
+            return
+          }
+          resolve({ stdout: stdout ?? "", stderr: stderr ?? "" })
+        },
+      )
+    })
+}
+
 export function getPanelItems(
   tab: PanelTab,
   session: TuiSessionSnapshot,
   memory: TuiMemorySnapshot,
   immune: TuiImmuneSnapshot,
   memoryFilter: MemoryFilter,
+  workspaceSessions: readonly TuiWorkspaceSession[] = [],
 ): InspectorItem[] {
   if (tab === "session") {
     const files: InspectorItem[] = session.staged.files.map((file) => ({ kind: "staged", file }))
@@ -438,6 +596,12 @@ export function getPanelItems(
   }
   if (tab === "immune") {
     return sortImmuneFindings(immune.findings).map((finding) => ({ kind: "immune", finding }))
+  }
+  if (tab === "sessions") {
+    return workspaceSessions.map((sessionItem) => ({
+      kind: "workspace_session",
+      session: sessionItem,
+    }))
   }
   const peers: InspectorItem[] = session.peers.active.map((peer) => ({ kind: "peer", peer }))
   const conflicts: InspectorItem[] = (session.peers.conflictDetails ?? []).map((detail) => ({
@@ -461,6 +625,9 @@ export function parsePanelTabArg(arg?: string): PanelTab | undefined {
   }
   if (norm === "peers" || norm === "peer" || norm === "conflicts") {
     return "peers"
+  }
+  if (norm === "sessions" || norm === "sess" || norm === "lobby") {
+    return "sessions"
   }
   return undefined
 }
@@ -638,8 +805,19 @@ export function createTuiSetup(
   statePathOverride?: string,
   immuneStatePathOverride?: string,
   sessionStatePathOverride?: string,
+  deps?: TuiSetupDeps,
 ) {
   return function setup(ctx: Plugin.Context) {
+    const env = deps?.env ?? (typeof process !== "undefined" ? process.env : {})
+    const workspaceRoot = env.BASALT_WORKSPACE?.trim() || ""
+    const lobbyModeRaw = env.BASALT_LOBBY_MODE?.trim().toLowerCase() ?? ""
+    const lobbyMode: "lobby" | "attached" | "" =
+      lobbyModeRaw === "lobby" || lobbyModeRaw === "attached" ? lobbyModeRaw : ""
+    const attachedSessionId = env.BASALT_ATTACHED_SESSION_ID?.trim() || ""
+    const handoffPath = env.BASALT_LOBBY_HANDOFF?.trim() || ""
+    const basaltBin = env.BASALT_BIN?.trim() || "basalt"
+    const cliRunner: BasaltCliRunner = deps?.cliRunner ?? createBasaltCliRunner(basaltBin)
+
     const statePath = statePathOverride ?? defaultTuiMemoryStatePath()
     const immuneStatePath =
       immuneStatePathOverride ??
@@ -683,9 +861,20 @@ export function createTuiSetup(
       },
     )
 
+    const [sessionsStore, setSessionsStore] = ctx.storage.memory<TuiSessionsSnapshot>(
+      "basalt-sessions",
+      {
+        initial: {
+          updatedAt: 0,
+          workspace: workspaceRoot,
+          sessions: [],
+        },
+      },
+    )
+
     const [uiStore, setUiStore] = ctx.storage.memory<BasaltUiState>("basalt-ui", {
       initial: {
-        panelTab: "session",
+        panelTab: lobbyMode === "lobby" ? "sessions" : "session",
         selectedIndex: 0,
         memoryFilter: "all",
         dismissedAlertAt: 0,
@@ -824,19 +1013,77 @@ export function createTuiSetup(
     // Load initial snapshots silently (no toast or blurred sound on startup).
     syncFromDisk(false)
 
-    const setPanelTab = (tab: PanelTab) => {
-      setUiStore((draft) => {
-        draft.panelTab = tab
-        draft.selectedIndex = 0
-      })
+    const resolveWorkspaceTarget = (): string =>
+      sessionsStore.workspace || workspaceRoot || (typeof process !== "undefined" ? process.cwd() : ".")
+
+    const refreshWorkspaceSessions = async (): Promise<TuiWorkspaceSession[]> => {
+      const ws = resolveWorkspaceTarget()
+      try {
+        const res = await cliRunner(["session", "list", "-w", ws, "--json"])
+        const parsed = parseSessionListJson(res.stdout)
+        setSessionsStore((draft) => {
+          draft.updatedAt = Date.now()
+          draft.workspace = ws
+          draft.sessions = parsed
+          draft.error = undefined
+        })
+        return parsed
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setSessionsStore((draft) => {
+          draft.updatedAt = Date.now()
+          draft.workspace = ws
+          draft.error = truncateText(msg, 120)
+        })
+        return sessionsStore.sessions
+      }
     }
 
-    const openInspectorTab = (tab?: PanelTab) => {
-      syncFromDisk(false)
-      if (tab) {
-        setPanelTab(tab)
+    if (lobbyMode === "lobby" || workspaceRoot) {
+      void refreshWorkspaceSessions()
+    }
+
+    const requestTuiExit = () => {
+      if (deps?.requestExit) {
+        deps.requestExit()
+        return
       }
-      ctx.ui.panel?.open?.("basalt")
+      try {
+        const cmds = ctx.keymap?.commands?.() ?? []
+        const exitCmd = cmds.find(
+          (c) => c.id && /^(app\.(exit|quit)|quit|exit)$/i.test(c.id),
+        )
+        if (exitCmd?.id && ctx.keymap?.dispatch) {
+          ctx.keymap.dispatch(exitCmd.id)
+          return
+        }
+      } catch {
+        // Fall through to renderer destroy + process.exit.
+      }
+      setTimeout(() => {
+        try {
+          ;(ctx.renderer as { destroy?: () => void } | undefined)?.destroy?.()
+        } catch {
+          // Ignore teardown error.
+        }
+        if (typeof process !== "undefined" && typeof process.exit === "function") {
+          process.exit(0)
+        }
+      }, 150)
+    }
+
+    const triggerHandoff = (payload: LobbyHandoffPayload) => {
+      if (!handoffPath) return false
+      if (!writeLobbyHandoff(handoffPath, payload)) {
+        ctx.ui.toast.show({
+          title: "Basalt Lobby",
+          message: "Failed to write handoff file",
+          variant: "error",
+        })
+        return false
+      }
+      requestTuiExit()
+      return true
     }
 
     const showDetailModal = (title: string, lines: Array<{ label: string; value: string; tone?: keyof TuiPalette }>) => {
@@ -866,6 +1113,330 @@ export function createTuiSetup(
         message: truncateText(lines.map((l) => l.value).join(" · "), 120),
         variant: "info",
       })
+    }
+
+    const setPanelTab = (tab: PanelTab) => {
+      setUiStore((draft) => {
+        draft.panelTab = tab
+        draft.selectedIndex = 0
+      })
+    }
+
+    const openInspectorTab = (tab?: PanelTab) => {
+      syncFromDisk(false)
+      if (tab === "sessions") {
+        void refreshWorkspaceSessions()
+      }
+      if (tab) {
+        setPanelTab(tab)
+      }
+      ctx.ui.panel?.open?.("basalt")
+    }
+
+    const attachToSession = async (session: TuiWorkspaceSession) => {
+      if (handoffPath) {
+        triggerHandoff({
+          action: session.remoteAgentUrl ? "attach" : "open",
+          session_id: session.sessionId,
+          ...(session.remoteAgentUrl ? { agent_url: session.remoteAgentUrl } : {}),
+          shadow_path: session.shadowPath,
+        })
+        return
+      }
+      const cliHint = session.remoteAgentUrl
+        ? `opencode attach ${session.remoteAgentUrl}`
+        : `basalt open --agent opencode --session ${session.sessionId} -w "${resolveWorkspaceTarget()}"`
+      showDetailModal(`Attach Session #${session.sessionId}`, [
+        { label: "Status & Sandbox", value: `${session.liveStatus} · ${session.confinement}`, tone: "info" },
+        { label: "Attach Command (run in another terminal or launch via `basalt open --lobby`)", value: cliHint, tone: "primary" },
+        { label: "Shadow Path", value: session.shadowPath, tone: "textMuted" },
+      ])
+    }
+
+    const startConfinedSession = async (opts: { minimalShadow: boolean; immune: boolean }) => {
+      const ws = resolveWorkspaceTarget()
+      ctx.ui.toast.show({
+        title: "Basalt Sessions",
+        message: "Starting confined OpenCode session...",
+        variant: "info",
+        duration: 2500,
+      })
+      try {
+        const args = [
+          "session",
+          "start",
+          "-w",
+          ws,
+          "--agent",
+          "opencode",
+          "--bind",
+          "127.0.0.1",
+          "--force",
+          "--json",
+          ...(opts.minimalShadow ? ["--minimal-shadow"] : []),
+          ...(opts.immune ? ["--immune"] : []),
+        ]
+        const res = await cliRunner(args)
+        const started = parseStartedSessionJson(res.stdout)
+        await refreshWorkspaceSessions()
+        if (!started) {
+          ctx.ui.toast.show({
+            title: "Basalt Sessions",
+            message: "Started session (check /sessions list)",
+            variant: "success",
+          })
+          return
+        }
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: `Started #${started.sessionId} (${started.confinement})`,
+          variant: "success",
+        })
+        if (handoffPath && lobbyMode === "attached" && ctx.ui.dialog?.confirm) {
+          const shouldSwitch = await ctx.ui.dialog.confirm({
+            title: "Switch Session?",
+            message: `Session #${started.sessionId} is ready (${started.confinement}). Attach to it now?`,
+            label: { confirm: "Attach", cancel: "Stay Here" },
+          })
+          if (!shouldSwitch) return
+        }
+        await attachToSession(started)
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: truncateText(err instanceof Error ? err.message : String(err), 120),
+          variant: "error",
+        })
+      }
+    }
+
+    const approveSessionAll = async (session: TuiWorkspaceSession) => {
+      const ws = resolveWorkspaceTarget()
+      if (ctx.ui.dialog?.confirm) {
+        const ok = await ctx.ui.dialog.confirm({
+          title: `Approve Session #${session.sessionId}?`,
+          message: `Apply all pending changes from session #${session.sessionId} into ${ws}?`,
+          label: { confirm: "Approve All", cancel: "Cancel" },
+        })
+        if (!ok) return
+      }
+      try {
+        await cliRunner(["session", "approve", "--all", "--session", session.sessionId, "-w", ws])
+        await refreshWorkspaceSessions()
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: `Approved all changes from #${session.sessionId}`,
+          variant: "success",
+        })
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: truncateText(err instanceof Error ? err.message : String(err), 120),
+          variant: "error",
+        })
+      }
+    }
+
+    const rejectSessionAll = async (session: TuiWorkspaceSession) => {
+      const ws = resolveWorkspaceTarget()
+      if (ctx.ui.dialog?.confirm) {
+        const ok = await ctx.ui.dialog.confirm({
+          title: `Reject Changes in #${session.sessionId}?`,
+          message: `Discard all staged changes in shadow session #${session.sessionId}?`,
+          label: { confirm: "Reject All", cancel: "Cancel" },
+        })
+        if (!ok) return
+      }
+      try {
+        await cliRunner(["session", "reject", "--all", "--session", session.sessionId, "-w", ws])
+        await refreshWorkspaceSessions()
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: `Rejected all changes in #${session.sessionId}`,
+          variant: "warning",
+        })
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: truncateText(err instanceof Error ? err.message : String(err), 120),
+          variant: "error",
+        })
+      }
+    }
+
+    const stopWorkspaceSession = async (session: TuiWorkspaceSession) => {
+      const ws = resolveWorkspaceTarget()
+      if (ctx.ui.dialog?.confirm) {
+        const ok = await ctx.ui.dialog.confirm({
+          title: `Stop Session #${session.sessionId}?`,
+          message: `Stop session #${session.sessionId} (${session.confinement}) and clean up its shadow?`,
+          label: { confirm: "Stop Session", cancel: "Cancel" },
+        })
+        if (!ok) return
+      }
+      try {
+        await cliRunner(["session", "stop", "--session", session.sessionId, "-w", ws])
+        await refreshWorkspaceSessions()
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: `Stopped session #${session.sessionId}`,
+          variant: "info",
+        })
+        if (lobbyMode === "attached" && attachedSessionId === session.sessionId && handoffPath) {
+          triggerHandoff({ action: "lobby" })
+        }
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Basalt Sessions",
+          message: truncateText(err instanceof Error ? err.message : String(err), 120),
+          variant: "error",
+        })
+      }
+    }
+
+    const openSessionsDialog = async () => {
+      const list = await refreshWorkspaceSessions()
+      const select = ctx.ui.dialog?.select
+      if (!select) {
+        openInspectorTab("sessions")
+        return
+      }
+      const options: Array<{
+        title: string
+        value: string
+        category?: string
+        description?: string
+        footer?: string
+        disabled?: boolean
+      }> = [
+        {
+          title: "+ Start confined session (minimal shadow)",
+          value: "__start_minimal__",
+          category: "New Confined Session",
+          description: "Spawns confined `opencode serve` via `basalt session start --bind 127.0.0.1`",
+        },
+        {
+          title: "+ Start confined session (minimal + immune)",
+          value: "__start_minimal_immune__",
+          category: "New Confined Session",
+          description: "Spawns confined `opencode serve` with Tier 2 Immune Peer enabled",
+        },
+        {
+          title: "+ Start confined session (full shadow)",
+          value: "__start_full__",
+          category: "New Confined Session",
+          description: "Spawns confined `opencode serve` with full shadow tree",
+        },
+      ]
+
+      for (const s of list) {
+        const isCurrent = Boolean(attachedSessionId && s.sessionId === attachedSessionId)
+        const pendingStr = typeof s.pendingCount === "number" ? `${s.pendingCount} pending` : ""
+        const attachTag = s.remoteAgentUrl ? "confined serve" : "shadow"
+        options.push({
+          title: `#${s.sessionId} · ${s.liveStatus}${isCurrent ? " (current)" : ""}`,
+          value: `sess:${s.sessionId}`,
+          category: s.liveStatus.toLowerCase() === "running" ? "Running Sessions" : "Other Sessions",
+          description: [s.confinement, pendingStr, attachTag].filter(Boolean).join(" · "),
+          footer: s.agent ?? "opencode",
+        })
+      }
+
+      const picked = await select<string>({
+        title:
+          lobbyMode === "lobby"
+            ? `Basalt Lobby (${list.filter((s) => s.liveStatus === "running").length} running)`
+            : `Basalt Sessions (${list.length} total)`,
+        placeholder: "Start a confined session or select an existing session...",
+        options,
+        actions: [
+          {
+            bind: "ctrl+o",
+            title: "Open Panel",
+            selection: "none",
+            onTrigger: () => {
+              ctx.ui.dialog?.clear?.()
+              openInspectorTab("sessions")
+            },
+          },
+        ],
+      })
+      if (!picked) return
+      if (picked === "__start_minimal__") {
+        await startConfinedSession({ minimalShadow: true, immune: false })
+        return
+      }
+      if (picked === "__start_minimal_immune__") {
+        await startConfinedSession({ minimalShadow: true, immune: true })
+        return
+      }
+      if (picked === "__start_full__") {
+        await startConfinedSession({ minimalShadow: false, immune: false })
+        return
+      }
+      if (!picked.startsWith("sess:")) return
+      const id = picked.slice("sess:".length)
+      const chosen = list.find((s) => s.sessionId === id)
+      if (!chosen) return
+
+      const isRunning = chosen.liveStatus.toLowerCase() === "running"
+      const actionPicked = await select<string>({
+        title: `Session #${chosen.sessionId} (${chosen.liveStatus})`,
+        placeholder: "Choose an action for this session...",
+        options: [
+          ...(isRunning
+            ? [
+                {
+                  title: chosen.remoteAgentUrl
+                    ? handoffPath
+                      ? "Attach to confined session"
+                      : "Show `opencode attach` command"
+                    : "Open session",
+                  value: "attach",
+                  description: `${chosen.confinement}${chosen.remoteAgentUrl ? ` · ${chosen.remoteAgentUrl}` : ""}`,
+                },
+                {
+                  title: "Approve all pending changes",
+                  value: "approve",
+                  description:
+                    typeof chosen.pendingCount === "number"
+                      ? `${chosen.pendingCount} pending file(s)`
+                      : "Apply shadow changes to real workspace",
+                },
+                {
+                  title: "Reject all pending changes",
+                  value: "reject",
+                  description: "Discard shadow modifications",
+                },
+                {
+                  title: "Stop session",
+                  value: "stop",
+                  description: "Terminate session and clean up shadow",
+                },
+              ]
+            : []),
+          {
+            title: "Inspect session details",
+            value: "inspect",
+            description: chosen.shadowPath,
+          },
+        ],
+      })
+      if (!actionPicked) return
+      if (actionPicked === "attach") await attachToSession(chosen)
+      else if (actionPicked === "approve") await approveSessionAll(chosen)
+      else if (actionPicked === "reject") await rejectSessionAll(chosen)
+      else if (actionPicked === "stop") await stopWorkspaceSession(chosen)
+      else if (actionPicked === "inspect") {
+        showDetailModal(`Session #${chosen.sessionId}`, [
+          { label: "Status", value: `${chosen.liveStatus} (${chosen.status})`, tone: isRunning ? "success" : "textMuted" },
+          { label: "Sandbox", value: chosen.confinement, tone: "info" },
+          ...(chosen.remoteAgentUrl
+            ? [{ label: "Confined Serve URL", value: chosen.remoteAgentUrl, tone: "primary" as const }]
+            : []),
+          { label: "Shadow Path", value: chosen.shadowPath, tone: "secondary" },
+        ])
+      }
     }
 
     const openMemoriesDialog = async () => {
@@ -1192,6 +1763,28 @@ export function createTuiSetup(
             run: () => openCheckpointsDialog(),
           },
           {
+            id: "basalt.sessions",
+            title: "Manage Basalt Sessions (Lobby / Confined Attach)",
+            description: "List, start, attach, approve, reject, or stop Basalt sessions",
+            group: "Basalt",
+            palette: true,
+            suggested: true,
+            slash: { name: "sessions", aliases: ["sess"] },
+            run: () => openSessionsDialog(),
+          },
+          {
+            id: "basalt.lobby.detach",
+            title: "Detach to Basalt Lobby",
+            description: "Leave the confined session running and return to Basalt Lobby",
+            group: "Basalt",
+            palette: true,
+            enabled: () => lobbyMode === "attached" && Boolean(handoffPath),
+            slash: { name: "detach" },
+            run: () => {
+              triggerHandoff({ action: "lobby" })
+            },
+          },
+          {
             id: "basalt.alert.dismiss",
             title: "Dismiss Basalt Alert Banner",
             description: "Hide the composer alert banner until a newer failure or finding arrives",
@@ -1244,6 +1837,16 @@ export function createTuiSetup(
             group: "Basalt Inspector",
             bind: "4",
             run: () => setPanelTab("peers"),
+          },
+          {
+            id: "basalt.panel.tab.5",
+            title: "Basalt Panel: Sessions Tab",
+            group: "Basalt Inspector",
+            bind: "5",
+            run: () => {
+              setPanelTab("sessions")
+              void refreshWorkspaceSessions()
+            },
           },
           {
             id: "basalt.panel.tab.prev",
@@ -1319,6 +1922,7 @@ export function createTuiSetup(
                 store,
                 immuneStore,
                 uiStore.memoryFilter,
+                sessionsStore.sessions,
               )
               if (items.length === 0) return
               setUiStore((draft) => {
@@ -1337,6 +1941,7 @@ export function createTuiSetup(
                 store,
                 immuneStore,
                 uiStore.memoryFilter,
+                sessionsStore.sessions,
               )
               if (items.length === 0) return
               setUiStore((draft) => {
@@ -1396,6 +2001,9 @@ export function createTuiSetup(
             bind: "r",
             run: () => {
               syncFromDisk(false)
+              if (lobbyMode === "lobby" || workspaceRoot || uiStore.panelTab === "sessions") {
+                void refreshWorkspaceSessions()
+              }
               ctx.ui.toast.show({
                 title: "Basalt Inspector",
                 message: "Refreshed snapshots from disk",
@@ -1434,6 +2042,12 @@ export function createTuiSetup(
         const palette = getPalette()
         const showSession = sessionStore.updatedAt > 0
         const showImmune = immuneStore.enabled || immuneStore.findings.length > 0
+        const showLobby =
+          lobbyMode === "lobby" || (sessionsStore.sessions.length > 0 && !showSession)
+        const workspaceSessionsList: readonly TuiWorkspaceSession[] = sessionsStore.sessions ?? []
+        const runningSessions = workspaceSessionsList.filter(
+          (s: TuiWorkspaceSession) => s.liveStatus.toLowerCase() === "running",
+        )
 
         const sessionDotColor =
           sessionStore.verify.status === "failed"
@@ -1474,6 +2088,42 @@ export function createTuiSetup(
 
         return (
           <box flexDirection="column" paddingTop={1} gap={1}>
+            {showLobby ? (
+              <box flexDirection="column">
+                <box flexDirection="row" gap={1}>
+                  <text fg={runningSessions.length > 0 ? palette.success : palette.info}>●</text>
+                  <text fg={palette.primary}>BASALT LOBBY</text>
+                  <text fg={palette.textMuted}>
+                    {`${runningSessions.length} running`}
+                  </text>
+                </box>
+                {workspaceSessionsList.slice(0, 5).map((s: TuiWorkspaceSession) => {
+                  const isRunning = s.liveStatus.toLowerCase() === "running"
+                  const isCurrent = Boolean(attachedSessionId && s.sessionId === attachedSessionId)
+                  return (
+                    <box flexDirection="row" gap={1} paddingLeft={2}>
+                      <text fg={isRunning ? palette.success : palette.textMuted}>
+                        {isCurrent ? "*" : "●"}
+                      </text>
+                      <text fg={palette.text}>{`#${s.sessionId}`}</text>
+                      <text fg={palette.info}>{truncateText(s.confinement, 18)}</text>
+                      {typeof s.pendingCount === "number" && s.pendingCount > 0 ? (
+                        <text fg={palette.warning}>{`${s.pendingCount}p`}</text>
+                      ) : null}
+                    </box>
+                  )
+                })}
+                {workspaceSessionsList.length === 0 ? (
+                  <box paddingLeft={2}>
+                    <text fg={palette.textMuted}>
+                      {sessionsStore.error
+                        ? `cli error: ${truncateText(sessionsStore.error, 26)}`
+                        : "No sessions yet (/sessions)"}
+                    </text>
+                  </box>
+                ) : null}
+              </box>
+            ) : null}
             {showSession ? (
               <box flexDirection="column">
                 <box flexDirection="row" gap={1}>
@@ -1638,7 +2288,13 @@ export function createTuiSetup(
               </box>
             ) : null}
 
-            <text fg={palette.textMuted}>ctrl+x b or /basalt to inspect</text>
+            <text fg={palette.textMuted}>
+              {lobbyMode === "attached"
+                ? "/sessions · /detach · ctrl+x b"
+                : lobbyMode === "lobby"
+                  ? "/sessions · ctrl+x b to manage"
+                  : "ctrl+x b or /basalt to inspect"}
+            </text>
           </box>
         )
       },
@@ -1648,14 +2304,28 @@ export function createTuiSetup(
     const unslotFooter = ctx.ui.slot({
       append: "prompt.footer.status",
       render: () => {
-        if (
-          sessionStore.updatedAt === 0 &&
-          store.updatedAt === 0 &&
-          immuneStore.updatedAt === 0
-        ) {
+        const hasSnapshot =
+          sessionStore.updatedAt > 0 ||
+          store.updatedAt > 0 ||
+          immuneStore.updatedAt > 0
+        if (!hasSnapshot && lobbyMode !== "lobby") {
           return null
         }
         const palette = getPalette()
+        if (!hasSnapshot && lobbyMode === "lobby") {
+          const runCount = (sessionsStore.sessions as readonly TuiWorkspaceSession[]).filter(
+            (s: TuiWorkspaceSession) => s.liveStatus.toLowerCase() === "running",
+          ).length
+          return (
+            <box flexDirection="row" gap={1}>
+              <text fg={runCount > 0 ? palette.success : palette.info}>●</text>
+              <text fg={palette.primary}>Basalt Lobby</text>
+              <text fg={palette.textMuted}>·</text>
+              <text fg={palette.text}>{`${runCount} running`}</text>
+              <text fg={palette.textMuted}>· /sessions</text>
+            </box>
+          )
+        }
         const hasError =
           immuneStore.stats.high > 0 || sessionStore.verify.status === "failed"
         const hasWarning =
@@ -1711,6 +2381,11 @@ export function createTuiSetup(
               <box flexDirection="row" gap={1}>
                 <text fg={palette.textMuted}>·</text>
                 <text fg={palette.warning}>{`${sessionStore.peers.conflicts} conflict`}</text>
+              </box>
+            ) : null}
+            {lobbyMode === "attached" ? (
+              <box flexDirection="row" gap={1}>
+                <text fg={palette.textMuted}>· /detach</text>
               </box>
             ) : null}
           </box>
@@ -1770,6 +2445,7 @@ export function createTuiSetup(
           store,
           immuneStore,
           uiStore.memoryFilter,
+          sessionsStore.sessions,
         )
         const clampedIndex =
           items.length > 0 ? Math.min(Math.max(0, uiStore.selectedIndex), items.length - 1) : 0
@@ -1861,6 +2537,21 @@ export function createTuiSetup(
                 <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
                 <text fg={palette.info}>[peer]</text>
                 <text fg={palette.text}>{`${truncateText(p.name, 22)} (${p.status})`}</text>
+              </box>
+            )
+          }
+          if (item.kind === "workspace_session") {
+            const wsSess = item.session
+            const isRun = wsSess.liveStatus.toLowerCase() === "running"
+            const isCur = Boolean(attachedSessionId && wsSess.sessionId === attachedSessionId)
+            return (
+              <box flexDirection="row" gap={1} backgroundColor={rowBg}>
+                <text fg={isSel ? palette.primary : palette.textMuted}>{prefix}</text>
+                <text fg={isRun ? palette.success : palette.textMuted}>
+                  {`[${wsSess.liveStatus}${isCur ? "*" : ""}]`}
+                </text>
+                <text fg={palette.text}>{`#${wsSess.sessionId}`}</text>
+                <text fg={palette.info}>{truncateText(wsSess.confinement, 18)}</text>
               </box>
             )
           }
@@ -1993,6 +2684,25 @@ export function createTuiSetup(
               </box>
             )
           }
+          if (selected?.kind === "workspace_session") {
+            const s = selected.session
+            return (
+              <box flexDirection="column" gap={1}>
+                <text fg={palette.primary}>{`Session #${s.sessionId}`}</text>
+                <text fg={s.liveStatus.toLowerCase() === "running" ? palette.success : palette.textMuted}>
+                  {`Status: ${s.liveStatus} · Sandbox: ${s.confinement}`}
+                </text>
+                {s.remoteAgentUrl ? (
+                  <text fg={palette.info}>{`Confined Serve: ${s.remoteAgentUrl}`}</text>
+                ) : null}
+                {typeof s.pendingCount === "number" ? (
+                  <text fg={palette.text}>{`Pending files: ${s.pendingCount}`}</text>
+                ) : null}
+                <text fg={palette.textMuted}>{`Shadow: ${s.shadowPath}`}</text>
+                <text fg={palette.accent}>Run /sessions to start, attach, approve, reject, or stop</text>
+              </box>
+            )
+          }
           return <text fg={palette.textMuted}>No item selected</text>
         }
 
@@ -2014,6 +2724,7 @@ export function createTuiSetup(
                 {renderTabPill("memory", "2", "Memory", store.stats.total)}
                 {renderTabPill("immune", "3", "Immune", immuneStore.stats.total)}
                 {renderTabPill("peers", "4", "Peers", sessionStore.peers.active.length)}
+                {renderTabPill("sessions", "5", "Sessions", sessionsStore.sessions.length)}
               </box>
               <text fg={palette.textMuted}>
                 {input.presentation === "fullscreen" ? "fullscreen" : "panel"}
@@ -2062,8 +2773,8 @@ export function createTuiSetup(
 
             <text fg={palette.textMuted}>
               {tab === "memory"
-                ? "1-4/Tab: tabs · j/k: select · m: filter · f: fullscreen · r: refresh · q/Esc: close"
-                : "1-4/Tab: tabs · j/k: select · f: fullscreen · r: refresh · q/Esc: close"}
+                ? "1-5/Tab: tabs · j/k: select · m: filter · f: fullscreen · r: refresh · q/Esc: close"
+                : "1-5/Tab: tabs · j/k: select · f: fullscreen · r: refresh · q/Esc: close"}
             </text>
           </box>
         )

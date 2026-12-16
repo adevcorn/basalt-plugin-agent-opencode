@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -10,6 +10,8 @@ mock.module("react/jsx-runtime", () => ({ jsx: jsxStub, jsxs: jsxStub, Fragment:
 const {
   computeUrgentAlert,
   createTuiSetup,
+  parseSessionListJson,
+  parseStartedSessionJson,
   readImmuneSnapshot,
   readMemorySnapshot,
   readSessionSnapshot,
@@ -40,6 +42,9 @@ function createFullMockTuiContext(opts?: {
   const dialogAlertCalls: Array<{ title: string; message: string }> = []
   let activePanel = opts?.initialPanel
   let nextSelectValue: unknown
+  let selectQueue: unknown[] = []
+  let confirmResult = true
+  const confirmCalls: Array<Record<string, unknown>> = []
   let triggerSelectAction: number | undefined
   let listenCb: ((ev: { details: { type: string } }) => void) | undefined
   let unlistened = false
@@ -98,7 +103,14 @@ function createFullMockTuiContext(opts?: {
           if (triggerSelectAction !== undefined && selectOpts.actions?.[triggerSelectAction]) {
             selectOpts.actions[triggerSelectAction].onTrigger()
           }
+          if (selectQueue.length > 0) {
+            return selectQueue.shift()
+          }
           return nextSelectValue
+        },
+        confirm: async (confirmOpts: Record<string, unknown>) => {
+          confirmCalls.push(confirmOpts)
+          return confirmResult
         },
         ...(opts?.withDialogShow === false
           ? {}
@@ -135,6 +147,13 @@ function createFullMockTuiContext(opts?: {
     setNextSelectValue: (v: unknown) => {
       nextSelectValue = v
     },
+    setSelectQueue: (values: unknown[]) => {
+      selectQueue = [...values]
+    },
+    setConfirmResult: (v: boolean) => {
+      confirmResult = v
+    },
+    confirmCalls,
     setTriggerSelectAction: (idx: number | undefined) => {
       triggerSelectAction = idx
     },
@@ -629,6 +648,257 @@ describe("TUI helpers & overhaul", () => {
       expect(closed).toBe(1)
 
       cleanup()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("parseSessionListJson & parseStartedSessionJson parse confined serve metadata and sort running first", () => {
+    const rawList = JSON.stringify({
+      sessions: [
+        {
+          session: {
+            session_id: 10,
+            status: "stopped",
+            agent: "opencode",
+            shadow_path: "/shadows/10",
+            confinement: "none",
+            immune: false,
+          },
+          live_status: "stopped",
+        },
+        {
+          session: {
+            session_id: 25,
+            status: "running",
+            agent: "opencode",
+            shadow_path: "/shadows/25",
+            remote_agent_url: "http://127.0.0.1:49100",
+            confinement: "job+appcontainer",
+            immune: true,
+          },
+          live_status: "running",
+          pending_count: 3,
+        },
+      ],
+    })
+    const list = parseSessionListJson(rawList)
+    expect(list.length).toBe(2)
+    expect(list[0].sessionId).toBe("25")
+    expect(list[0].remoteAgentUrl).toBe("http://127.0.0.1:49100")
+    expect(list[0].pendingCount).toBe(3)
+    expect(list[0].immune).toBe(true)
+    expect(list[1].liveStatus).toBe("stopped")
+
+    const started = parseStartedSessionJson(
+      JSON.stringify({
+        session_id: 30,
+        status: "running",
+        agent: "opencode",
+        shadow_path: "/shadows/30",
+        remote_agent_url: "http://127.0.0.1:49200",
+        confinement: "seatbelt(tier3)",
+        immune: false,
+      }),
+    )
+    expect(started?.sessionId).toBe("30")
+    expect(started?.remoteAgentUrl).toBe("http://127.0.0.1:49200")
+    expect(started?.confinement).toBe("seatbelt(tier3)")
+  })
+
+  test("Lobby mode manages confined sessions, /sessions start/attach/approve/reject/stop, /detach, and 5 Sessions tab", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "basalt-tui-lobby-"))
+    try {
+      const memPath = join(dir, "memory-state.json")
+      const immPath = join(dir, "immune-state.json")
+      const sesPath = join(dir, "session-state.json")
+      const handoffPath = join(dir, "handoff.json")
+      const cliCalls: string[][] = []
+      let exitCount = 0
+
+      const existingListPayload = {
+        sessions: [
+          {
+            session: {
+              session_id: 101,
+              status: "running",
+              agent: "opencode",
+              shadow_path: "C:/shadows/101",
+              remote_agent_url: "http://127.0.0.1:48001",
+              confinement: "seatbelt",
+              immune: true,
+            },
+            live_status: "running",
+            pending_count: 2,
+          },
+          {
+            session: {
+              session_id: 99,
+              status: "running",
+              agent: "codex",
+              shadow_path: "C:/shadows/99",
+              confinement: "none",
+              immune: false,
+            },
+            live_status: "running",
+            pending_count: 0,
+          },
+        ],
+      }
+
+      const cliRunner = async (args: string[]) => {
+        cliCalls.push(args)
+        if (args[0] === "session" && args[1] === "list") {
+          return { stdout: JSON.stringify(existingListPayload), stderr: "" }
+        }
+        if (args[0] === "session" && args[1] === "start") {
+          return {
+            stdout: JSON.stringify({
+              session_id: 202,
+              status: "running",
+              agent: "opencode",
+              shadow_path: "C:/shadows/202",
+              remote_agent_url: "http://127.0.0.1:48202",
+              confinement: "job(tier3)",
+              immune: false,
+            }),
+            stderr: "",
+          }
+        }
+        return { stdout: "{}", stderr: "" }
+      }
+
+      // 1. Lobby mode setup loads sessions and renders BASALT LOBBY in sidebar + footer
+      const lobbyEnv = createFullMockTuiContext({
+        initialPanel: { name: "basalt", sessionID: "ses-lobby" },
+      })
+      const cleanupLobby = createTuiSetup(memPath, immPath, sesPath, {
+        env: {
+          BASALT_WORKSPACE: "C:/repo",
+          BASALT_LOBBY_MODE: "lobby",
+          BASALT_LOBBY_HANDOFF: handoffPath,
+        },
+        cliRunner,
+        requestExit: () => {
+          exitCount++
+        },
+      })(lobbyEnv.ctx)
+
+      await new Promise((r) => setTimeout(r, 10))
+      expect(lobbyEnv.stores["basalt-ui"].panelTab).toBe("sessions")
+      expect(JSON.stringify(lobbyEnv.slots[0].render())).toContain("BASALT LOBBY")
+      expect(JSON.stringify(lobbyEnv.slots[0].render())).toContain("#101")
+      expect(JSON.stringify(lobbyEnv.slots[1].render())).toContain("Basalt Lobby")
+
+      // /detach disabled in lobby mode
+      expect(findCommand(lobbyEnv.layers, "basalt.lobby.detach")?.cmd.enabled()).toBe(false)
+
+      // Inspector 5 Sessions tab renders selected session details
+      const panelRender = lobbyEnv.slots[3].render({
+        name: "basalt",
+        sessionID: "ses-lobby",
+        width: 120,
+        presentation: "fullscreen",
+        focused: true,
+        focus: () => {},
+        close: () => {},
+        toggleFullscreen: () => {},
+      })
+      expect(JSON.stringify(panelRender)).toContain("Confined Serve: http://127.0.0.1:48001")
+
+      // Start confined session from /sessions -> writes attach handoff and triggers exit
+      const sessionsCmd = findCommand(lobbyEnv.layers, "basalt.sessions")
+      lobbyEnv.setSelectQueue(["__start_minimal__"])
+      await sessionsCmd?.cmd.run()
+      const startCall = cliCalls.find((c) => c[1] === "start")
+      expect(startCall).toEqual([
+        "session",
+        "start",
+        "-w",
+        "C:/repo",
+        "--agent",
+        "opencode",
+        "--bind",
+        "127.0.0.1",
+        "--force",
+        "--json",
+        "--minimal-shadow",
+      ])
+      expect(existsSync(handoffPath)).toBe(true)
+      expect(JSON.parse(readFileSync(handoffPath, "utf8"))).toEqual({
+        action: "attach",
+        session_id: "202",
+        agent_url: "http://127.0.0.1:48202",
+        shadow_path: "C:/shadows/202",
+      })
+      expect(exitCount).toBe(1)
+
+      // Legacy non-remote session writes action: "open"
+      lobbyEnv.setSelectQueue(["sess:99", "attach"])
+      await sessionsCmd?.cmd.run()
+      expect(JSON.parse(readFileSync(handoffPath, "utf8"))).toEqual({
+        action: "open",
+        session_id: "99",
+        shadow_path: "C:/shadows/99",
+      })
+      expect(exitCount).toBe(2)
+
+      // Approve & Stop respect dialog.confirm gating
+      lobbyEnv.setConfirmResult(false)
+      lobbyEnv.setSelectQueue(["sess:101", "approve"])
+      await sessionsCmd?.cmd.run()
+      expect(cliCalls.some((c) => c[1] === "approve")).toBe(false)
+
+      lobbyEnv.setConfirmResult(true)
+      lobbyEnv.setSelectQueue(["sess:101", "approve"])
+      await sessionsCmd?.cmd.run()
+      expect(cliCalls.some((c) => c[1] === "approve" && c.includes("101"))).toBe(true)
+
+      lobbyEnv.setSelectQueue(["sess:101", "reject"])
+      await sessionsCmd?.cmd.run()
+      expect(cliCalls.some((c) => c[1] === "reject" && c.includes("101"))).toBe(true)
+
+      cleanupLobby()
+
+      // 2. Attached lobby mode enables /detach -> writes action: "lobby" and triggers exit
+      const attachedEnv = createFullMockTuiContext()
+      const cleanupAttached = createTuiSetup(memPath, immPath, sesPath, {
+        env: {
+          BASALT_WORKSPACE: "C:/repo",
+          BASALT_LOBBY_MODE: "attached",
+          BASALT_ATTACHED_SESSION_ID: "101",
+          BASALT_LOBBY_HANDOFF: handoffPath,
+        },
+        cliRunner,
+        requestExit: () => {
+          exitCount++
+        },
+      })(attachedEnv.ctx)
+
+      const detachCmd = findCommand(attachedEnv.layers, "basalt.lobby.detach")
+      expect(detachCmd?.cmd.enabled()).toBe(true)
+      detachCmd?.cmd.run()
+      expect(JSON.parse(readFileSync(handoffPath, "utf8"))).toEqual({ action: "lobby" })
+      expect(exitCount).toBe(3)
+
+      // 3. Non-lobby attached mode displays `opencode attach` dialog instead of handoff exit
+      const standaloneEnv = createFullMockTuiContext()
+      const cleanupStandalone = createTuiSetup(memPath, immPath, sesPath, {
+        env: { BASALT_WORKSPACE: "C:/repo" },
+        cliRunner,
+        requestExit: () => {
+          exitCount++
+        },
+      })(standaloneEnv.ctx)
+      standaloneEnv.setSelectQueue(["sess:101", "attach"])
+      await findCommand(standaloneEnv.layers, "basalt.sessions")?.cmd.run()
+      expect(JSON.stringify(standaloneEnv.dialogShowCalls[0])).toContain(
+        "opencode attach http://127.0.0.1:48001",
+      )
+      expect(exitCount).toBe(3)
+
+      cleanupAttached()
+      cleanupStandalone()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

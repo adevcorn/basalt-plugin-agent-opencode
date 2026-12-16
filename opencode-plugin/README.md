@@ -14,19 +14,20 @@ Basalt integration for OpenCode (**`basalt open --agent opencode .`** and manage
    - **`sidebar.content`**: color-coded `BASALT SESSION`, `MEMORIES`, and `IMMUNE` sections using `ctx.theme` (`resolvePalette` with dark/light fallbacks).
    - **`prompt.footer.status`**: always-visible 1-line status pill (`Basalt · N staged +add/-del · check ✓/✗ · N mem`) shown even when the sidebar is collapsed.
    - **`session.composer.top`**: dismissible alert banner shown only on high-severity Immune findings, failed `check`/`verify`, or peer conflicts.
-   - **`session.panel` ("Basalt Inspector")**: tabbed interactive side/fullscreen panel (`Session`, `Memory`, `Immune`, `Peers`) with responsive side-by-side or stacked layout.
-   - **Slash commands, command palette & dialogs**: `/basalt [tab]` (or `ctrl+x b`), `/memories` (`/mem`), `/immune`, `/checkpoints` (`/ckpt`), and `Dismiss Basalt Alert Banner` with fuzzy-searchable `ui.dialog.select` pickers and detail modals.
+   - **`session.panel` ("Basalt Inspector")**: tabbed interactive side/fullscreen panel (`Session`, `Memory`, `Immune`, `Peers`, `Sessions`) with responsive side-by-side or stacked layout.
+   - **Slash commands, command palette & dialogs**: `/basalt [tab]` (or `ctrl+x b`), `/memories` (`/mem`), `/immune`, `/checkpoints` (`/ckpt`), `/sessions` (`/sess`), `/detach` (in `--lobby` attached mode), and `Dismiss Basalt Alert Banner` with fuzzy-searchable `ui.dialog.select` pickers and detail modals.
    - **Blurred desktop alerts**: triggers `ctx.attention.notify` (`when: "blurred"`) on new high Immune findings or failed idle checks.
+   - **Basalt Lobby mode (`basalt open --lobby --agent opencode .`)**: launches OpenCode without an initial session; manage running sessions, start **confined** loopback `opencode serve` sessions, attach in the same terminal (`opencode attach <url>`), approve/reject/stop sessions, and `/detach` back to the Lobby.
 
 ### Basalt Inspector (`session.panel`) Keybindings
 
 Active when the `Basalt Inspector` panel is focused:
 
-- `1`–`4`, `h`/`l`, `left`/`right`, `tab`/`shift+tab`: switch between `Session`, `Memory`, `Immune`, and `Peers` tabs
+- `1`–`5`, `h`/`l`, `left`/`right`, `tab`/`shift+tab`: switch between `Session`, `Memory`, `Immune`, `Peers`, and `Sessions` tabs
 - `j`/`k`, `down`/`up`: move selection in the list pane
 - `m`: cycle memory filter (`all` → `stale` → `staged`) on the `Memory` tab
 - `f`: toggle panel / fullscreen presentation
-- `r`: refresh snapshots from disk
+- `r`: refresh snapshots (and workspace sessions) from disk
 - `q` / `Esc`: close the Inspector panel
 
 ## Options
