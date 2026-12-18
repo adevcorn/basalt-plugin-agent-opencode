@@ -106,6 +106,8 @@ export type Options = {
   autoSteerDelivery?: boolean
   /** Register diagnostic `basalt_probe` tool when true (default false). */
   debug?: boolean
+  /** Register the native `basalt_plan` dispatch tool (default true). */
+  planTool?: boolean
 }
 
 export type ResolvedOptions = {
@@ -130,6 +132,7 @@ export type ResolvedOptions = {
   autoCheckAction: "warn" | "steer"
   autoSteerDelivery: boolean
   debug: boolean
+  planTool: boolean
 }
 
 export const DEFAULTS: ResolvedOptions = {
@@ -154,6 +157,7 @@ export const DEFAULTS: ResolvedOptions = {
   autoCheckAction: "warn",
   autoSteerDelivery: true,
   debug: false,
+  planTool: true,
 }
 
 /** Text markers that identify Basalt tool outputs even when un-tracked. */
@@ -311,6 +315,7 @@ export function loadOptions(
     autoCheckOnIdle,
     autoCheckAction,
     autoSteerDelivery: Boolean(rawMerged.autoSteerDelivery),
+    planTool: Boolean(rawMerged.planTool),
   }
 
   if (!merged.mcpUrl && env.BASALT_MCP_URL) {
@@ -2275,6 +2280,864 @@ export function applyTailMasking(
   return saved
 }
 
+// ---- Plan dispatch: bounded plan → wave → record loop ----------------------
+//
+// A deterministic bookkeeping state machine around multi-step work. The agent
+// writes the plan, executes each dispatched step with its normal tools (or a
+// peer subagent), and records the outcome here. Nothing in this section calls
+// a model or edits files: it enforces DAG order, parallel/peer caps, write-set
+// serialization, retry/replan budgets, and evidence-gated success.
+
+export const PLAN_TOOL = "basalt_plan"
+
+export type PlanStepMode = "read_only" | "mutate" | "verify"
+
+export type PlanVerifier = {
+  lane: "check" | "test" | "verify" | "fork_phantom" | "run"
+  path?: string
+  filter?: string
+  variants?: number
+  pbt_iterations?: number
+  [key: string]: unknown
+}
+
+export type PlanStep = {
+  id: string
+  intent: string
+  agent?: string
+  depends_on?: string[]
+  mode?: PlanStepMode
+  tools?: string[]
+  files?: { read?: string[]; write?: string[] }
+  verifier?: PlanVerifier
+  acceptance?: string
+  timeout_ms?: number
+  on_failure?: "abort" | "replan" | `retry:${number}`
+}
+
+export type PlanBudget = {
+  max_steps: number
+  max_parallel: number
+  max_peers: number
+  max_wall_ms: number
+  max_replans: number
+}
+
+export type Plan = {
+  version?: number
+  id: string
+  goal: string
+  complexity?: "trivial" | "multi_step" | "open_ended"
+  budget?: Partial<PlanBudget>
+  steps: PlanStep[]
+}
+
+export type NormalizedPlan = {
+  version: 1
+  id: string
+  goal: string
+  complexity: "trivial" | "multi_step" | "open_ended"
+  budget: PlanBudget
+  steps: PlanStep[]
+}
+
+export type PlanIssue = { code: string; message: string; step_id?: string }
+
+export const PLAN_BUDGET_DEFAULTS: PlanBudget = {
+  max_steps: 12,
+  max_parallel: 4,
+  max_peers: 2,
+  max_wall_ms: 900_000,
+  max_replans: 2,
+}
+
+/** True when two write-set paths name the same file or one contains the other. */
+export function planPathsOverlap(a: string, b: string): boolean {
+  const norm = (p: string) => p.trim().replace(/^\.\//, "").replace(/\/+$/, "")
+  const x = norm(a)
+  const y = norm(b)
+  if (!x || !y) return false
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)
+}
+
+export function isPeerStep(step: PlanStep): boolean {
+  return typeof step.agent === "string" && step.agent.startsWith("peer:")
+}
+
+/** True when `id` transitively depends on `target` (or is `target`). */
+export function planDependsOn(steps: PlanStep[], id: string, target: string): boolean {
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const seen = new Set<string>()
+  const visit = (current: string): boolean => {
+    if (current === target) return true
+    if (seen.has(current)) return false
+    seen.add(current)
+    return (byId.get(current)?.depends_on ?? []).some(visit)
+  }
+  return visit(id)
+}
+
+function findPlanCycle(steps: PlanStep[]): string[] | undefined {
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const state = new Map<string, 1 | 2>()
+  const stack: string[] = []
+  const visit = (id: string): string[] | undefined => {
+    const current = state.get(id)
+    if (current === 1) return [...stack.slice(stack.indexOf(id)), id]
+    if (current === 2) return undefined
+    state.set(id, 1)
+    stack.push(id)
+    for (const dep of byId.get(id)?.depends_on ?? []) {
+      const cycle = visit(dep)
+      if (cycle) return cycle
+    }
+    stack.pop()
+    state.set(id, 2)
+    return undefined
+  }
+  for (const step of steps) {
+    const cycle = visit(step.id)
+    if (cycle) return cycle
+  }
+  return undefined
+}
+
+/**
+ * Validate and default a plan. Inferred mode: verifier → `verify`, write set →
+ * `mutate`, otherwise `read_only`. `on_failure` defaults to `replan`.
+ */
+export function normalizePlan(plan: Plan): { plan?: NormalizedPlan; issues: PlanIssue[] } {
+  const issues: PlanIssue[] = []
+  if (!plan || typeof plan !== "object") {
+    return { issues: [{ code: "invalid_plan", message: "plan must be an object" }] }
+  }
+
+  const budget: PlanBudget = { ...PLAN_BUDGET_DEFAULTS }
+  const rawBudget = (plan.budget ?? {}) as Partial<PlanBudget>
+  for (const key of Object.keys(PLAN_BUDGET_DEFAULTS) as Array<keyof PlanBudget>) {
+    const value = rawBudget[key]
+    if (value === undefined) continue
+    const minimum = key === "max_peers" ? 0 : 1
+    if (typeof value !== "number" || !Number.isFinite(value) || value < minimum) {
+      issues.push({ code: "invalid_budget", message: `budget.${key} must be >= ${minimum}` })
+      continue
+    }
+    budget[key] = Math.floor(value)
+  }
+
+  if (typeof plan.id !== "string" || plan.id.trim() === "") {
+    issues.push({ code: "missing_plan_id", message: "plan.id is required" })
+  }
+  if (typeof plan.goal !== "string" || plan.goal.trim() === "") {
+    issues.push({ code: "missing_goal", message: "plan.goal is required" })
+  }
+  if (plan.version !== undefined && plan.version !== 1) {
+    issues.push({ code: "unsupported_version", message: `unsupported plan version ${plan.version}` })
+  }
+
+  const rawSteps = Array.isArray(plan.steps) ? plan.steps : []
+  if (rawSteps.length === 0) {
+    issues.push({ code: "no_steps", message: "plan.steps must contain at least one step" })
+  }
+
+  const ids = new Set<string>()
+  const steps: PlanStep[] = rawSteps.map((raw, index) => {
+    const id = typeof raw?.id === "string" ? raw.id.trim() : ""
+    if (!id) {
+      issues.push({ code: "missing_step_id", message: `steps[${index}] is missing a non-empty id` })
+    } else if (ids.has(id)) {
+      issues.push({ code: "duplicate_step_id", message: `duplicate step id '${id}'`, step_id: id })
+    }
+    if (id) ids.add(id)
+
+    const intent = typeof raw?.intent === "string" ? raw.intent.trim() : ""
+    if (!intent) {
+      issues.push({ code: "missing_intent", message: `step '${id || index}' is missing intent`, step_id: id || undefined })
+    }
+
+    const stringList = (value: unknown): string[] =>
+      Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.trim() !== "") : []
+    const write = stringList(raw?.files?.write)
+    const read = stringList(raw?.files?.read)
+    const verifier = raw?.verifier && typeof raw.verifier === "object" ? raw.verifier : undefined
+    const mode: PlanStepMode = raw?.mode ?? (verifier ? "verify" : write.length > 0 ? "mutate" : "read_only")
+    if (mode !== "read_only" && mode !== "mutate" && mode !== "verify") {
+      issues.push({ code: "invalid_mode", message: `step '${id}' has invalid mode '${String(mode)}'`, step_id: id })
+    }
+    if (mode === "verify" && !verifier) {
+      issues.push({ code: "verify_without_verifier", message: `verify step '${id}' needs a verifier`, step_id: id })
+    }
+    if (mode === "mutate" && write.length === 0) {
+      issues.push({ code: "mutate_without_write_set", message: `mutate step '${id}' must declare files.write`, step_id: id })
+    }
+
+    const dependsOn = stringList(raw?.depends_on)
+    const acceptance = typeof raw?.acceptance === "string" ? raw.acceptance.trim() : ""
+    if (!acceptance && !verifier) {
+      issues.push({ code: "missing_acceptance", message: `step '${id}' needs acceptance criteria or a verifier`, step_id: id })
+    }
+    if (typeof raw?.agent === "string" && raw.agent.startsWith("peer:") && raw.agent.slice(5).trim() === "") {
+      issues.push({ code: "invalid_peer", message: `step '${id}' has an empty peer name`, step_id: id })
+    }
+    if (raw?.timeout_ms !== undefined && (typeof raw.timeout_ms !== "number" || raw.timeout_ms <= 0)) {
+      issues.push({ code: "invalid_timeout", message: `step '${id}' timeout_ms must be positive`, step_id: id })
+    }
+    const onFailure = raw?.on_failure ?? "replan"
+    if (!/^(abort|replan|retry:\d+)$/.test(onFailure)) {
+      issues.push({ code: "invalid_on_failure", message: `step '${id}' on_failure must be abort, replan, or retry:<n>`, step_id: id })
+    }
+
+    return {
+      ...raw,
+      id,
+      intent,
+      depends_on: dependsOn,
+      mode,
+      files: { read, write },
+      verifier,
+      acceptance: acceptance || undefined,
+      on_failure: onFailure,
+    }
+  })
+
+  for (const step of steps) {
+    for (const dep of step.depends_on ?? []) {
+      if (dep === step.id) {
+        issues.push({ code: "self_dependency", message: `step '${step.id}' depends on itself`, step_id: step.id })
+      } else if (!ids.has(dep)) {
+        issues.push({ code: "unknown_dependency", message: `step '${step.id}' depends on unknown step '${dep}'`, step_id: step.id })
+      }
+    }
+  }
+
+  const cycle = findPlanCycle(steps)
+  if (cycle) {
+    issues.push({ code: "dependency_cycle", message: `dependency cycle: ${cycle.join(" -> ")}` })
+  }
+
+  const mutating = steps.filter((s) => s.mode === "mutate")
+  for (let i = 0; i < mutating.length; i++) {
+    for (let j = i + 1; j < mutating.length; j++) {
+      const a = mutating[i]
+      const b = mutating[j]
+      const overlaps = (a.files?.write ?? []).some((p) =>
+        (b.files?.write ?? []).some((q) => planPathsOverlap(p, q)),
+      )
+      if (
+        overlaps &&
+        !planDependsOn(steps, a.id, b.id) &&
+        !planDependsOn(steps, b.id, a.id)
+      ) {
+        issues.push({
+          code: "unordered_write_conflict",
+          message: `steps '${a.id}' and '${b.id}' write overlapping paths; add a depends_on to order them`,
+          step_id: a.id,
+        })
+      }
+    }
+  }
+
+  if (steps.length > budget.max_steps) {
+    issues.push({
+      code: "plan_exceeds_max_steps",
+      message: `plan has ${steps.length} steps but budget.max_steps is ${budget.max_steps}`,
+    })
+  }
+
+  if (issues.length > 0) return { issues }
+  return {
+    plan: {
+      version: 1,
+      id: plan.id.trim(),
+      goal: plan.goal.trim(),
+      complexity: plan.complexity ?? "multi_step",
+      budget,
+      steps,
+    },
+    issues: [],
+  }
+}
+
+export type PlanAnalysis = {
+  step_count: number
+  max_parallelism: number
+  waves: string[][]
+  critical_path: string[]
+  peer_steps: string[]
+  serialized_write_pairs: Array<[string, string]>
+}
+
+/** Static shape of a plan: waves under the caps, critical path, peer needs. */
+export function analyzePlan(plan: NormalizedPlan): PlanAnalysis {
+  const scheduled = new Set<string>()
+  const waves: string[][] = []
+  while (scheduled.size < plan.steps.length) {
+    const ready = plan.steps.filter(
+      (s) => !scheduled.has(s.id) && (s.depends_on ?? []).every((d) => scheduled.has(d)),
+    )
+    if (ready.length === 0) break
+    const wave: string[] = []
+    let peers = 0
+    const mutations: string[][] = []
+    for (const step of ready) {
+      if (wave.length >= plan.budget.max_parallel) break
+      if (isPeerStep(step) && peers >= plan.budget.max_peers) continue
+      if (step.mode === "mutate") {
+        const writes = step.files?.write ?? []
+        if (mutations.some((w) => w.some((p) => writes.some((q) => planPathsOverlap(p, q))))) continue
+        mutations.push(writes)
+      }
+      wave.push(step.id)
+      if (isPeerStep(step)) peers++
+    }
+    if (wave.length === 0) break
+    for (const id of wave) scheduled.add(id)
+    waves.push(wave)
+  }
+
+  const memo = new Map<string, string[]>()
+  const visiting = new Set<string>()
+  const longest = (id: string): string[] => {
+    const cached = memo.get(id)
+    if (cached) return cached
+    if (visiting.has(id)) return []
+    visiting.add(id)
+    const step = plan.steps.find((s) => s.id === id)
+    let best: string[] = []
+    for (const dep of step?.depends_on ?? []) {
+      const chain = longest(dep)
+      if (chain.length > best.length) best = chain
+    }
+    visiting.delete(id)
+    const result = [...best, id]
+    memo.set(id, result)
+    return result
+  }
+  let criticalPath: string[] = []
+  for (const step of plan.steps) {
+    const chain = longest(step.id)
+    if (chain.length > criticalPath.length) criticalPath = chain
+  }
+
+  const serialized: Array<[string, string]> = []
+  const mutating = plan.steps.filter((s) => s.mode === "mutate")
+  for (let i = 0; i < mutating.length; i++) {
+    for (let j = i + 1; j < mutating.length; j++) {
+      const a = mutating[i]
+      const b = mutating[j]
+      const overlaps = (a.files?.write ?? []).some((p) =>
+        (b.files?.write ?? []).some((q) => planPathsOverlap(p, q)),
+      )
+      if (
+        overlaps &&
+        !planDependsOn(plan.steps, a.id, b.id) &&
+        !planDependsOn(plan.steps, b.id, a.id)
+      ) {
+        serialized.push([a.id, b.id])
+      }
+    }
+  }
+
+  return {
+    step_count: plan.steps.length,
+    max_parallelism: waves.reduce((max, wave) => Math.max(max, wave.length), 0),
+    waves,
+    critical_path: criticalPath,
+    peer_steps: plan.steps.filter(isPeerStep).map((s) => s.id),
+    serialized_write_pairs: serialized,
+  }
+}
+
+export type StepRunStatus = "pending" | "running" | "succeeded" | "failed"
+
+export type StepRun = {
+  status: StepRunStatus
+  attempts: number
+  evidence?: string
+  diagnostics?: unknown[]
+  files_touched?: string[]
+  verifiers_passed?: boolean
+  started_at?: number
+  ended_at?: number
+}
+
+export type PlanRunStatus = "running" | "blocked" | "succeeded" | "failed" | "aborted"
+
+export type PlanStepResult = {
+  status: "succeeded" | "failed"
+  evidence?: string
+  diagnostics?: unknown[]
+  files_touched?: string[]
+  verifiers_passed?: boolean
+}
+
+export type PlanPatch = {
+  add?: PlanStep[]
+  modify?: Array<{ id: string; step: PlanStep }>
+  remove?: string[]
+}
+
+export type PlanRun = {
+  run_id: string
+  plan: NormalizedPlan
+  status: PlanRunStatus
+  reason?: string
+  created_at: number
+  updated_at: number
+  started_at: number
+  ended_at?: number
+  waves: Array<{ index: number; steps: string[]; at: number }>
+  steps: Record<string, StepRun>
+  replans: Array<{ after_step?: string; patch: PlanPatch; reason?: string; at: number }>
+  failure_hashes: string[]
+  usage: { steps_attempted: number; peers: number; wall_ms: number }
+}
+
+export function isPlanTerminal(status: PlanRunStatus): boolean {
+  return status === "succeeded" || status === "failed" || status === "aborted"
+}
+
+function finishPlanRun(run: PlanRun, status: PlanRunStatus, reason: string | undefined, now: number): void {
+  run.status = status
+  run.reason = reason
+  run.ended_at = now
+  run.updated_at = now
+  run.usage.wall_ms = Math.max(run.usage.wall_ms, Math.max(0, now - run.started_at))
+}
+
+function planFailureHash(stepId: string, diagnostics: unknown[] | undefined): string {
+  const codes = (diagnostics ?? []).map((d) => {
+    if (d && typeof d === "object") {
+      const obj = d as Record<string, unknown>
+      return String(obj.code ?? obj.message ?? "")
+    }
+    return String(d)
+  })
+  return `${stepId}:${codes.sort().join("|")}`
+}
+
+function expireTimedOutSteps(run: PlanRun, now: number): void {
+  for (const step of run.plan.steps) {
+    const sr = run.steps[step.id]
+    if (sr.status !== "running" || !step.timeout_ms || sr.started_at === undefined) continue
+    if (now - sr.started_at < step.timeout_ms) continue
+    sr.status = "failed"
+    sr.attempts += 1
+    sr.ended_at = now
+    sr.diagnostics = [{ code: "TIMEOUT", message: `step exceeded ${step.timeout_ms}ms` }]
+    run.usage.steps_attempted += 1
+    run.failure_hashes.push(planFailureHash(step.id, sr.diagnostics))
+    run.status = "blocked"
+    run.reason = `step '${step.id}' timed out`
+  }
+}
+
+export function createPlanRun(
+  plan: Plan,
+  opts: { now?: number; runId?: string } = {},
+): { run?: PlanRun; issues: PlanIssue[] } {
+  const normalized = normalizePlan(plan)
+  if (!normalized.plan) return { issues: normalized.issues }
+  const now = opts.now ?? Date.now()
+  const steps: Record<string, StepRun> = {}
+  for (const step of normalized.plan.steps) steps[step.id] = { status: "pending", attempts: 0 }
+  return {
+    run: {
+      run_id: opts.runId ?? `planrun-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      plan: normalized.plan,
+      status: "running",
+      created_at: now,
+      updated_at: now,
+      started_at: now,
+      waves: [],
+      steps,
+      replans: [],
+      failure_hashes: [],
+      usage: { steps_attempted: 0, peers: 0, wall_ms: 0 },
+    },
+    issues: [],
+  }
+}
+
+/**
+ * Dispatch the next wave, marking its steps `running`. Returns `[]` while a
+ * wave is still outstanding or once the run is terminal/blocked.
+ */
+export function dispatchPlanWave(run: PlanRun, now = Date.now()): PlanStep[] {
+  if (run.status !== "running") return []
+  run.updated_at = now
+  run.usage.wall_ms = Math.max(0, now - run.started_at)
+
+  expireTimedOutSteps(run, now)
+  if (run.status !== "running") return []
+
+  const ready = run.plan.steps.filter(
+    (s) =>
+      run.steps[s.id].status === "pending" &&
+      (s.depends_on ?? []).every((d) => run.steps[d]?.status === "succeeded"),
+  )
+
+  if (ready.length === 0) {
+    const statuses = run.plan.steps.map((s) => run.steps[s.id].status)
+    if (statuses.every((s) => s === "succeeded")) {
+      finishPlanRun(run, "succeeded", undefined, now)
+    } else if (statuses.some((s) => s === "running")) {
+      // Wait for the outstanding records.
+    } else if (statuses.some((s) => s === "failed")) {
+      run.status = "blocked"
+      run.reason = "failed dependency; replan or abort"
+      run.updated_at = now
+    } else {
+      finishPlanRun(run, "blocked", "no runnable steps", now)
+    }
+    return []
+  }
+
+  if (now - run.started_at > run.plan.budget.max_wall_ms) {
+    finishPlanRun(run, "aborted", "wall-clock budget exceeded", now)
+    return []
+  }
+  if (run.usage.steps_attempted >= run.plan.budget.max_steps) {
+    finishPlanRun(run, "aborted", "step budget exceeded", now)
+    return []
+  }
+
+  const selected: PlanStep[] = []
+  let peers = 0
+  const waveMutations: string[][] = []
+  for (const step of ready) {
+    if (selected.length >= run.plan.budget.max_parallel) break
+    if (isPeerStep(step) && peers >= run.plan.budget.max_peers) continue
+    if (step.mode === "mutate") {
+      const writes = step.files?.write ?? []
+      if (waveMutations.some((w) => w.some((p) => writes.some((q) => planPathsOverlap(p, q))))) {
+        continue
+      }
+      waveMutations.push(writes)
+    }
+    selected.push(step)
+    if (isPeerStep(step)) peers++
+  }
+
+  if (selected.length === 0) {
+    run.status = "blocked"
+    run.reason = "parallel/peer caps prevent progress"
+    run.updated_at = now
+    return []
+  }
+
+  for (const step of selected) {
+    const sr = run.steps[step.id]
+    sr.status = "running"
+    sr.started_at = now
+    if (isPeerStep(step)) run.usage.peers += 1
+  }
+  run.waves.push({ index: run.waves.length, steps: selected.map((s) => s.id), at: now })
+  return selected
+}
+
+/** Record a step outcome. Success requires evidence, and green verifiers. */
+export function recordPlanStep(
+  run: PlanRun,
+  stepId: string,
+  result: PlanStepResult,
+  now = Date.now(),
+): { ok: boolean; error?: string; wave: PlanStep[] } {
+  const step = run.plan.steps.find((s) => s.id === stepId)
+  const sr = run.steps[stepId]
+  if (!step || !sr) return { ok: false, error: `unknown step '${stepId}'`, wave: [] }
+  if (sr.status !== "running") {
+    return { ok: false, error: `step '${stepId}' is ${sr.status}, not running`, wave: [] }
+  }
+  const status = result?.status
+  if (status !== "succeeded" && status !== "failed") {
+    return { ok: false, error: "result.status must be succeeded or failed", wave: [] }
+  }
+
+  if (status === "succeeded") {
+    const evidence = typeof result.evidence === "string" ? result.evidence.trim() : ""
+    if (!evidence) {
+      return { ok: false, error: `step '${stepId}' cannot succeed without evidence`, wave: [] }
+    }
+    if (step.verifier && result.verifiers_passed !== true) {
+      return {
+        ok: false,
+        error: `step '${stepId}' declares a verifier; set verifiers_passed: true only after it is green`,
+        wave: [],
+      }
+    }
+  }
+
+  run.updated_at = now
+  run.usage.steps_attempted += 1
+  sr.ended_at = now
+  if (result.files_touched) sr.files_touched = result.files_touched
+
+  if (status === "succeeded") {
+    sr.status = "succeeded"
+    sr.evidence = result.evidence?.trim()
+    sr.verifiers_passed = result.verifiers_passed
+    return { ok: true, wave: dispatchPlanWave(run, now) }
+  }
+
+  sr.status = "failed"
+  sr.attempts += 1
+  sr.diagnostics = result.diagnostics ?? []
+  const hash = planFailureHash(stepId, sr.diagnostics)
+  run.failure_hashes.push(hash)
+  const repeats = run.failure_hashes.filter((h) => h === hash).length
+  const policy = step.on_failure ?? "replan"
+
+  if (policy.startsWith("retry:")) {
+    const max = Number(policy.slice("retry:".length))
+    if (Number.isFinite(max) && sr.attempts <= max) {
+      sr.status = "pending"
+      sr.started_at = undefined
+      sr.ended_at = undefined
+      return { ok: true, wave: dispatchPlanWave(run, now) }
+    }
+  }
+
+  if (repeats >= 2) {
+    run.status = "blocked"
+    run.reason = `no progress: step '${stepId}' failed twice with the same diagnostics`
+    return { ok: true, wave: [] }
+  }
+  if (policy === "abort") {
+    finishPlanRun(run, "failed", `step '${stepId}' failed (abort policy)`, now)
+    return { ok: true, wave: [] }
+  }
+  run.status = "blocked"
+  run.reason = `replan required after step '${stepId}'`
+  return { ok: true, wave: [] }
+}
+
+/** Apply a bounded patch while blocked, then dispatch the next wave. */
+export function applyPlanReplan(
+  run: PlanRun,
+  patch: PlanPatch,
+  reason?: string,
+  now = Date.now(),
+): { ok: boolean; issues: PlanIssue[]; wave: PlanStep[] } {
+  if (run.status !== "blocked") {
+    return {
+      ok: false,
+      issues: [{ code: "not_blocked", message: `replan requires status blocked (current: ${run.status})` }],
+      wave: [],
+    }
+  }
+  if (run.replans.length >= run.plan.budget.max_replans) {
+    finishPlanRun(run, "failed", "replan budget exceeded", now)
+    return { ok: false, issues: [{ code: "replan_budget_exceeded", message: "replan budget exceeded" }], wave: [] }
+  }
+
+  const removeIds = new Set((patch.remove ?? []).filter((id): id is string => typeof id === "string"))
+  for (const id of removeIds) {
+    const sr = run.steps[id]
+    if (!sr) {
+      return { ok: false, issues: [{ code: "unknown_step", message: `cannot remove unknown step '${id}'` }], wave: [] }
+    }
+    if (sr.status === "running" || sr.status === "succeeded") {
+      return { ok: false, issues: [{ code: "protected_step", message: `cannot remove ${sr.status} step '${id}'` }], wave: [] }
+    }
+  }
+  const modifyMap = new Map<string, PlanStep>()
+  for (const entry of patch.modify ?? []) {
+    if (!entry || typeof entry.id !== "string" || !entry.step) {
+      return { ok: false, issues: [{ code: "invalid_modify", message: "modify entries need { id, step }" }], wave: [] }
+    }
+    const sr = run.steps[entry.id]
+    if (!sr) {
+      return { ok: false, issues: [{ code: "unknown_step", message: `cannot modify unknown step '${entry.id}'` }], wave: [] }
+    }
+    if (sr.status === "running" || sr.status === "succeeded") {
+      return { ok: false, issues: [{ code: "protected_step", message: `cannot modify ${sr.status} step '${entry.id}'` }], wave: [] }
+    }
+    modifyMap.set(entry.id, entry.step)
+  }
+
+  const nextSteps: PlanStep[] = []
+  for (const step of run.plan.steps) {
+    if (removeIds.has(step.id)) continue
+    nextSteps.push(modifyMap.get(step.id) ?? step)
+  }
+  for (const step of patch.add ?? []) nextSteps.push(step)
+
+  const normalized = normalizePlan({
+    version: 1,
+    id: run.plan.id,
+    goal: run.plan.goal,
+    complexity: run.plan.complexity,
+    budget: run.plan.budget,
+    steps: nextSteps,
+  })
+  if (!normalized.plan) return { ok: false, issues: normalized.issues, wave: [] }
+
+  const priorFailed = run.plan.steps.find((s) => run.steps[s.id].status === "failed")?.id
+  run.plan = normalized.plan
+  const nextRuns: Record<string, StepRun> = {}
+  for (const step of run.plan.steps) {
+    const existing = run.steps[step.id]
+    const modified = modifyMap.has(step.id)
+    nextRuns[step.id] = existing && !modified ? existing : { status: "pending", attempts: existing?.attempts ?? 0 }
+  }
+  run.steps = nextRuns
+  run.replans.push({ after_step: priorFailed, patch, reason, at: now })
+  run.status = "running"
+  run.reason = undefined
+  run.updated_at = now
+  return { ok: true, issues: [], wave: dispatchPlanWave(run, now) }
+}
+
+export function abortPlanRun(run: PlanRun, reason: string, now = Date.now()): void {
+  if (isPlanTerminal(run.status)) return
+  finishPlanRun(run, "aborted", reason, now)
+}
+
+export function planRunSummary(run: PlanRun) {
+  const counts: Record<StepRunStatus, number> = { pending: 0, running: 0, succeeded: 0, failed: 0 }
+  for (const step of run.plan.steps) counts[run.steps[step.id]?.status ?? "pending"]++
+  return {
+    steps_total: run.plan.steps.length,
+    pending: counts.pending,
+    running: counts.running,
+    succeeded: counts.succeeded,
+    failed: counts.failed,
+    replans: run.replans.length,
+    steps_attempted: run.usage.steps_attempted,
+    peers_dispatched: run.usage.peers,
+    wall_ms: run.usage.wall_ms,
+  }
+}
+
+export type PlanToolArgs = {
+  action: "create" | "next" | "record" | "replan" | "status" | "abort" | "review"
+  plan?: Plan
+  force?: boolean
+  step_id?: string
+  result?: PlanStepResult
+  patch?: PlanPatch
+  reason?: string
+  full?: boolean
+}
+
+export type PlanToolContext = { sessionID?: string }
+
+function planError(error: string, issues: PlanIssue[] = []): { content: string } {
+  return { content: JSON.stringify({ ok: false, error, issues }) }
+}
+
+function planPayload(run: PlanRun) {
+  return {
+    run_id: run.run_id,
+    plan_id: run.plan.id,
+    goal: run.plan.goal,
+    status: run.status,
+    reason: run.reason,
+    budget: run.plan.budget,
+    usage: run.usage,
+    summary: planRunSummary(run),
+  }
+}
+
+export function planWaveView(steps: PlanStep[]) {
+  return steps.map((s) => ({
+    id: s.id,
+    intent: s.intent,
+    agent: s.agent,
+    mode: s.mode,
+    tools: s.tools,
+    files: s.files,
+    verifier: s.verifier,
+    acceptance: s.acceptance,
+    timeout_ms: s.timeout_ms,
+  }))
+}
+
+/**
+ * Native `basalt_plan` tool: one plan run per OpenCode session, in memory.
+ * `create` validates and dispatches wave 0; `next` returns the current/next
+ * wave; `record` advances the state machine; `replan` patches a blocked run.
+ */
+export function createPlanTool() {
+  const runs = new Map<string, PlanRun>()
+  const execute = (args: PlanToolArgs, context: PlanToolContext = {}): { content: string } => {
+    const sessionID = context.sessionID ?? "default"
+    const run = runs.get(sessionID)
+
+    switch (args?.action) {
+      case "review": {
+        if (!args.plan) return planError("review requires a plan")
+        const normalized = normalizePlan(args.plan)
+        if (!normalized.plan) return planError("plan validation failed", normalized.issues)
+        return {
+          content: JSON.stringify({ ok: true, plan: normalized.plan, analysis: analyzePlan(normalized.plan) }),
+        }
+      }
+      case "create": {
+        if (!args.plan) return planError("create requires a plan")
+        if (run && !isPlanTerminal(run.status) && !args.force) {
+          return planError(`a plan is already active in this session (${run.run_id}, ${run.status}); abort it or pass force`)
+        }
+        const created = createPlanRun(args.plan)
+        if (!created.run) return planError("plan validation failed", created.issues)
+        runs.set(sessionID, created.run)
+        const wave = dispatchPlanWave(created.run)
+        return {
+          content: JSON.stringify({
+            ok: true,
+            ...planPayload(created.run),
+            analysis: analyzePlan(created.run.plan),
+            wave: planWaveView(wave),
+          }),
+        }
+      }
+      case "next": {
+        if (!run) return planError("no active plan; call create first")
+        const wave = dispatchPlanWave(run)
+        return { content: JSON.stringify({ ok: true, ...planPayload(run), wave: planWaveView(wave) }) }
+      }
+      case "record": {
+        if (!run) return planError("no active plan; call create first")
+        if (!args.step_id || !args.result) return planError("record requires step_id and result")
+        const recorded = recordPlanStep(run, args.step_id, args.result)
+        if (!recorded.ok) return planError(recorded.error ?? "record failed")
+        return {
+          content: JSON.stringify({ ok: true, ...planPayload(run), wave: planWaveView(recorded.wave) }),
+        }
+      }
+      case "replan": {
+        if (!run) return planError("no active plan; call create first")
+        if (!args.patch) return planError("replan requires a patch")
+        const replanned = applyPlanReplan(run, args.patch, args.reason)
+        if (!replanned.ok) return planError("replan rejected", replanned.issues)
+        return {
+          content: JSON.stringify({ ok: true, ...planPayload(run), wave: planWaveView(replanned.wave) }),
+        }
+      }
+      case "abort": {
+        if (!run) return planError("no active plan; call create first")
+        abortPlanRun(run, args.reason ?? "aborted by agent")
+        return { content: JSON.stringify({ ok: true, ...planPayload(run) }) }
+      }
+      case "status": {
+        if (!run) return planError("no active plan; call create first")
+        return {
+          content: JSON.stringify({
+            ok: true,
+            ...planPayload(run),
+            steps: run.steps,
+            ...(args.full ? { plan: run.plan, replans: run.replans, waves: run.waves } : {}),
+          }),
+        }
+      }
+      default:
+        return planError(`unknown action '${String(args?.action)}'`)
+    }
+  }
+  return { execute, runs }
+}
+
 const plugin: Plugin.Plugin = {
   id: "basalt",
   async setup(ctx) {
@@ -2282,6 +3145,7 @@ const plugin: Plugin.Plugin = {
     const state = new Map<string, MaskState>()
     const memorySessions = new Map<string, SessionMemoryActivity>()
     const basaltToolNames = new Set<string>()
+    const planTool = createPlanTool()
     let contextHookCalls = 0
     let activeSessionID: string | undefined
 
@@ -2374,6 +3238,49 @@ const plugin: Plugin.Plugin = {
             execute: async (args) => mcpClient!.callTool(tool.name, args),
           })
         }
+      }
+
+      if (options.planTool) {
+        editor.add({
+          name: PLAN_TOOL,
+          description:
+            "Bounded plan dispatch for multi-step work. create a plan, receive ready waves " +
+            "(DAG order with parallel/peer caps and write-set serialization), record each step's " +
+            "outcome, and replan when blocked. The agent executes the steps; this tool only " +
+            "enforces ordering, budgets, and evidence-gated success. Actions: review, create, " +
+            "next, record, replan, status, abort.",
+          input: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["review", "create", "next", "record", "replan", "status", "abort"],
+              },
+              plan: {
+                type: "object",
+                description:
+                  "Plan for review/create: { id, goal, complexity?, budget?, steps: [{ id, intent, agent?, depends_on?, mode?, tools?, files?: { read?, write? }, verifier?, acceptance?, timeout_ms?, on_failure? }] }",
+              },
+              force: { type: "boolean", description: "Replace an active plan on create." },
+              step_id: { type: "string", description: "Step id for record." },
+              result: {
+                type: "object",
+                description:
+                  "Outcome for record: { status: 'succeeded'|'failed', evidence?, diagnostics?, files_touched?, verifiers_passed? }",
+              },
+              patch: {
+                type: "object",
+                description: "Patch for replan: { add?, modify?: [{ id, step }], remove? }",
+              },
+              reason: { type: "string", description: "Reason for replan/abort." },
+              full: { type: "boolean", description: "Include the full plan and waves in status." },
+            },
+            required: ["action"],
+            additionalProperties: false,
+          } as JsonSchema.JsonSchema,
+          execute: async (args, context) =>
+            planTool.execute(args as PlanToolArgs, { sessionID: context?.sessionID }),
+        })
       }
 
       if (options.debug) {

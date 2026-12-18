@@ -188,7 +188,8 @@ pub fn prepare_opencode_launch(req: &AgentLaunchRequest) -> AgentLaunchPreparati
         ],
         "autoMemory": true,
         "memoryLlmExtract": true,
-        "debug": false
+        "debug": false,
+        "planTool": true
     });
     if let Some(ref url) = req.mcp_url {
         // When `mcpUrl` is configured, the embedded OpenCode plugin exposes

@@ -57,6 +57,7 @@ Precedence: **defaults < sibling `config.json` < `BASALT_PLUGIN_OPTIONS` env JSO
 | `autoCheckAction` | `"warn"` | `"warn"` updates TUI sidebar + toast; `"steer"` also notifies the agent via `ctx.session.synthetic` on idle check failure (also via `BASALT_AUTO_CHECK_ACTION`). |
 | `autoSteerDelivery` | `true` | Automatically deliver Basalt steers (and `get_steer_queue` / piggybacked steers) into OpenCode via `ctx.session.synthetic` without manual polling. |
 | `debug` | `false` | When `true`, registers the `basalt_probe` diagnostic tool. |
+| `planTool` | `true` | Registers the native `basalt_plan` tool: bounded plan dispatch (`review` → `create` → `next` → `record` → `replan`/`status`/`abort`) with DAG ordering, parallel/peer caps, write-set serialization, retry/replan budgets, and evidence-gated success. |
 
 ## Distribution
 

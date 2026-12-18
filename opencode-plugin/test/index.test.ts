@@ -449,7 +449,8 @@ describe("digest & setup", () => {
     }
 
     const cleanup = await plugin.setup(mockCtx)
-    expect(added).toEqual([])
+    // Only the native plan tool is registered without an MCP connection.
+    expect(added).toEqual(["basalt_plan"])
     expect(removed).toEqual([...DEFAULT_HIDE_TOOLS])
     expect(hooks).toEqual(["context", "compaction"])
     if (typeof cleanup === "function") await cleanup()
